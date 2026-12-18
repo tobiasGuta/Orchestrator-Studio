@@ -112,6 +112,11 @@ class StateDB:
                     updated_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS run_profiles (
+                    run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+                    snapshot TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS steps (
                     id TEXT PRIMARY KEY,
                     run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
@@ -195,9 +200,12 @@ class StateDB:
 
     def delete_history(self, run_id: str) -> bool:
         with self.tx() as conn:
-            return conn.execute(
-                "DELETE FROM runs WHERE id = ? AND status IN ('SUCCEEDED', 'FAILED')", (run_id,)
-            ).rowcount == 1
+            return (
+                conn.execute(
+                    "DELETE FROM runs WHERE id = ? AND status IN ('SUCCEEDED', 'FAILED')", (run_id,)
+                ).rowcount
+                == 1
+            )
 
     def create_run(
         self,
@@ -206,6 +214,7 @@ class StateDB:
         goal: str,
         simulate: bool,
         require_approval: bool,
+        profile: dict | None = None,
     ) -> dict[str, Any]:
         now = utc_now_iso()
         with self.tx() as conn:
@@ -216,6 +225,8 @@ class StateDB:
                 """,
                 (run_id, repo_path, goal, int(simulate), int(require_approval), now, now),
             )
+            if profile:
+                conn.execute("INSERT INTO run_profiles VALUES (?, ?)", (run_id, json.dumps(profile)))
         return self.get_run(run_id)  # type: ignore[return-value]
 
     def update_run(self, run_id: str, **fields: Any) -> None:
@@ -240,6 +251,11 @@ class StateDB:
         with self.tx() as conn:
             conn.execute(f"UPDATE runs SET {cols} WHERE id = ?", vals)
 
+    def run_profile(self, run_id: str) -> dict | None:
+        with self.read() as conn:
+            row = conn.execute("SELECT snapshot FROM run_profiles WHERE run_id=?", (run_id,)).fetchone()
+            return json.loads(row[0]) if row else None
+
     def get_run(self, run_id: str) -> dict[str, Any] | None:
         with self.read() as conn:
             row = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
@@ -248,14 +264,35 @@ class StateDB:
             run = dict(row)
             run["simulate"] = bool(run["simulate"])
             run["require_approval"] = bool(run["require_approval"])
+            profile = self.run_profile(run_id)
+            run["profile"] = profile["id"] if profile else None
+            run["profile_name"] = profile["name"] if profile else None
             run["steps"] = self.list_steps(run_id)
+            if profile:
+                for step in run["steps"]:
+                    step["role_name"] = profile["roles"][step["role"]]["name"] or step["role"]
             run["sessions"] = self.list_worker_sessions(run_id)
+            # Keep all attempt boundaries even after verbose logs exceed the UI event limit.
+            run["timeline"] = [
+                dict(event)
+                for event in conn.execute(
+                    """SELECT step_id, kind, created_at FROM events WHERE run_id = ?
+                   AND kind IN ('step_dispatched','verification_result','step_failed',
+                                'paused_quota','overload_backoff','plan_generated',
+                                'run_cancelled','run_error','attempt_interrupted')
+                   ORDER BY id""",
+                    (run_id,),
+                )
+            ]
             return run
 
     def list_runs(self, limit: int = 30) -> list[dict[str, Any]]:
         with self.read() as conn:
             rows = conn.execute(
-                "SELECT * FROM runs ORDER BY created_at DESC LIMIT ?", (limit,)
+                """SELECT runs.*, json_extract(snapshot, '$.id') AS profile,
+                          json_extract(snapshot, '$.name') AS profile_name
+                   FROM runs LEFT JOIN run_profiles ON run_id=runs.id ORDER BY created_at DESC LIMIT ?""",
+                (limit,),
             ).fetchall()
             out = []
             for row in rows:

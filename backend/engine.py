@@ -7,6 +7,8 @@ import hashlib
 import json
 import logging
 import uuid
+import tempfile
+from pathlib import Path
 from collections.abc import Callable, Coroutine
 from typing import Any
 
@@ -35,9 +37,14 @@ VERIFY_COMMANDS = {
 }
 
 
-def validate_plan(plan, roles):
+def plan_schema(roles):
     schema = json.loads((get_project_root() / "plan.schema.json").read_text())
-    jsonschema.validate(plan, schema)
+    schema["properties"]["tasks"]["items"]["properties"]["role"]["enum"] = list(roles)
+    return schema
+
+
+def validate_plan(plan, roles):
+    jsonschema.validate(plan, plan_schema(roles))
     graph = {}
     for t in plan["tasks"]:
         if t["id"] in graph or t["role"] not in roles:
@@ -130,6 +137,7 @@ class OrchestratorEngine:
                         raise RuntimeError(msg)
                 for step in run["steps"]:
                     if step["status"] == "RUNNING":
+                        self.db.record_event(rid, "attempt_interrupted", {}, step["id"])
                         self.db.transition_step(step["id"], "CRASH_RECOVERY")
                     if step["status"] in {
                         "RUNNING",
@@ -215,6 +223,7 @@ class OrchestratorEngine:
         simulate: bool = False,
         require_approval: bool | None = None,
         simulate_quota_pause: bool = False,
+        profile: str | None = None,
     ) -> dict[str, Any]:
         run_id = f"run-{uuid.uuid4().hex[:8]}"
         req_app = self.cfg.policy.require_plan_approval if require_approval is None else require_approval
@@ -224,6 +233,7 @@ class OrchestratorEngine:
             goal=goal,
             simulate=simulate,
             require_approval=req_app,
+            profile=self.cfg.snapshot(profile),
         )
         self._schedule(run_id, True, simulate_quota_pause)
         await self.broadcast_run_state(run_id)
@@ -311,7 +321,7 @@ class OrchestratorEngine:
                     self.db.transition_step(step["id"], "PREFLIGHT", wake_at=None, pause_reason=None)
                 self.db.update_run(run_id, status="RUNNING")
             planning = not run["steps"] or any(
-                s["role"] == "planner" and s["status"] != "SUCCEEDED" for s in run["steps"]
+                s["task_id"] == "plan" and s["status"] != "SUCCEEDED" for s in run["steps"]
             )
             self._schedule(run_id, planning)
             await self.emit(run_id, "run_resumed", {"resumed_steps": [s["task_id"] for s in resumed]})
@@ -340,6 +350,10 @@ class OrchestratorEngine:
             await self.broadcast_run_state(run_id)
         return self.db.get_run(run_id) or {}
 
+    def _profile(self, run_id):
+        # Runs created before profiles existed retain their stored step pins.
+        return self.db.run_profile(run_id) or self.cfg.snapshot()
+
     async def _run_planning_and_dispatch(
         self,
         run_id: str,
@@ -365,10 +379,19 @@ class OrchestratorEngine:
                 await self.emit(run_id, "worktree_ready", vars(wt))
             if not run["steps"]:
                 self._insert_plan_steps(
-                    run_id, [dict(id="plan", title="Plan", role="planner", goal=run["goal"])], False
+                    run_id,
+                    [
+                        dict(
+                            id="plan",
+                            title="Plan",
+                            role=self._profile(run_id)["planner"],
+                            goal=run["goal"],
+                        )
+                    ],
+                    False,
                 )
             run = self.db.get_run(run_id)
-            planner = next(s for s in run["steps"] if s["role"] == "planner")
+            planner = next(s for s in run["steps"] if s["task_id"] == "plan")
             if planner["status"] != "PAUSED_QUOTA":
                 await self._execute_single_step(run, planner)
             planner = self.db.get_step(planner["id"])
@@ -400,7 +423,8 @@ class OrchestratorEngine:
                 "simulated": True,
             },
         )
-        planner = self.cfg.roles["planner"]
+        profile = self._profile(run_id)
+        planner = RoleConfig.model_validate(profile["roles"][profile["planner"]])
         await self.emit(
             run_id,
             "worker_init",
@@ -412,36 +436,23 @@ class OrchestratorEngine:
             },
         )
         await asyncio.sleep(0.5)
-        tasks = [
-            {
-                "id": "t1",
-                "title": "Scaffold configuration schema & test stubs",
-                "role": "boilerplate",
-                "goal": f"Create typed configuration and test fixtures for: {goal}",
-                "target_files": ["src/config.py", "tests/test_config.py"],
-                "verify_cmd": "pytest -q tests/test_config.py",
-                "depends_on": [],
-            },
-            {
-                "id": "t2",
-                "title": "Implement core thread-safe logic",
-                "role": "core_logic",
-                "goal": f"Implement production logic with concurrency safety for: {goal}",
-                "target_files": ["src/core.py", "tests/test_core.py"],
-                "verify_cmd": "pytest -q tests/test_core.py",
-                "depends_on": ["t1"],
-            },
-            {
-                "id": "t3",
-                "title": "Read-only security & diff audit",
-                "role": "security_review",
-                "goal": "Audit git diff for race conditions, header spoofing, and auth edge cases",
-                "target_files": [],
-                "verify_cmd": None,
-                "depends_on": ["t2"],
-            },
-        ]
-        summary = f"3-stage strict-pinned plan for: {goal}"
+        tasks = []
+        limit = plan_schema(profile["workers"])["properties"]["tasks"]["maxItems"]
+        for index, key in enumerate(profile["workers"][:limit], 1):
+            role = profile["roles"][key]
+            purpose = role["description"] or role["name"] or key
+            tasks.append(
+                {
+                    "id": f"t{index}",
+                    "title": role["name"] or key,
+                    "role": key,
+                    "goal": f"{purpose} — {goal}",
+                    "target_files": [],
+                    "verify_cmd": None if role["sandbox"] == "read-only" else "pytest -q",
+                    "depends_on": [f"t{index - 1}"] if index > 1 else [],
+                }
+            )
+        summary = f"Simulated {profile['name']} plan for: {goal}"
         self.db.update_run(run_id, plan_summary=summary)
         self._insert_plan_steps(run_id, tasks, require_approval)
         await self.emit(run_id, "plan_generated", {"summary": summary, "tasks": tasks})
@@ -453,9 +464,10 @@ class OrchestratorEngine:
         require_approval: bool,
     ) -> None:
         initial_status = "AWAITING_APPROVAL" if require_approval else "QUEUED"
+        profile = self._profile(run_id)
         for t in tasks:
             role_name = t["role"]
-            rcfg = self.cfg.roles[role_name]
+            rcfg = RoleConfig.model_validate(profile["roles"][role_name])
             self.db.create_step(
                 {
                     "id": f"{run_id}:{t['id']}",
@@ -530,7 +542,7 @@ class OrchestratorEngine:
                 run["simulate"]
                 and simulate_quota_pause
                 and not sim_pause_triggered
-                and step["task_id"] == "t2"
+                and step["task_id"] == ("t2" if len(steps) > 1 else "t1")
             )
             if do_sim_pause:
                 sim_pause_triggered = True
@@ -582,7 +594,6 @@ class OrchestratorEngine:
                     return
             attempt = int(step["attempt"]) + 1
             step = self.db.transition_step(step_id, "RUNNING")
-            await self.broadcast_run_state(run_id)
 
             sess = self.db.get_worker_session(run_id, step_id)
             resume_sid = sess["external_session_id"] if sess else None
@@ -603,6 +614,7 @@ class OrchestratorEngine:
                 step_id=step_id,
             )
 
+            await self.broadcast_run_state(run_id)
             if run["simulate"]:
                 outcome = await self._run_simulated_worker(run, step, attempt, trigger_sim_pause)
                 trigger_sim_pause = False
@@ -616,9 +628,9 @@ class OrchestratorEngine:
 
             if outcome.status == "SUCCESS":
                 self.db.transition_step(step_id, "VERIFICATION_GATE", output_text=outcome.response_text)
-                if step["role"] == "planner":
+                if step["task_id"] == "plan":
                     plan = outcome.structured_output
-                    validate_plan(plan, self.cfg.roles)
+                    validate_plan(plan, self._profile(run_id)["workers"])
                     approval = run["require_approval"] or any(t["verify_cmd"] for t in plan["tasks"])
                     with self.db.tx():
                         self.db.update_run(
@@ -862,25 +874,56 @@ class OrchestratorEngine:
                 pgid=pgid,
             )
 
-        schema = None
-        if step["role"] == "planner":
-            schema = get_project_root() / "plan.schema.json"
+        profile = self.db.run_profile(run_id)
+        if profile:
+            role = profile["roles"][step["role"]]
+            context = (
+                f"Role: {role['name'] or step['role']}\n{role['description']}\n{role['instructions']}\n"
+            )
+        else:
+            context = ""
+        if step["task_id"] == "plan":
+            profile = profile or self.cfg.snapshot()
+            roster = {
+                key: {k: profile["roles"][key][k] for k in ("name", "description", "sandbox")}
+                for key in profile["workers"]
+            }
+            schema = plan_schema(roster)
             prompt = (
-                f"Inspect the repository read-only and plan 2 to 5 tasks following the schema. "
+                context + "Inspect the repository read-only. Plan only the tasks needed for the goal. "
+                "Choose role IDs from this roster and respect sandbox permissions. "
+                f"Workers: {json.dumps(roster)}\n"
                 f"Use only {list(VERIFY_COMMANDS)} or null for verify_cmd. Goal: {run['goal']}"
             )
-            if step["provider"] == "antigravity":
-                return await self.agy.run_structured_plan(
+            with tempfile.TemporaryDirectory(prefix="orch-plan-") as directory:
+                path = Path(directory) / "plan.schema.json"
+                path.write_text(json.dumps(schema), encoding="utf-8")
+                if step["provider"] == "antigravity":
+                    return await self.agy.run_structured_plan(
+                        run_id,
+                        wt,
+                        step["model"],
+                        step["effort"],
+                        prompt,
+                        path,
+                        _on_ev,
+                        _on_sid,
+                        resume_conversation_id=resume_sid,
+                    )
+                return await self.codex.execute_step(
                     run_id,
+                    step_id,
                     wt,
                     step["model"],
                     step["effort"],
+                    "read-only",
                     prompt,
-                    schema,
+                    resume_sid,
                     _on_ev,
                     _on_sid,
-                    resume_conversation_id=resume_sid,
+                    output_schema_path=path,
                 )
+        prompt = context + prompt
         if step["provider"] == "antigravity":
             return await self.agy.execute_step(
                 run_id=run_id,
@@ -903,7 +946,6 @@ class OrchestratorEngine:
             sandbox=step["sandbox"],
             prompt=prompt,
             resume_thread_id=resume_sid,
-            output_schema_path=schema,
             on_event=_on_ev,
             on_session_id=_on_sid,
         )
@@ -916,10 +958,10 @@ class OrchestratorEngine:
     ) -> tuple[bool, str]:
         if run["simulate"]:
             await asyncio.sleep(0.4)
-            if step["task_id"] == "t2" and attempt == 1:
+            if step["task_id"] == "t2" and attempt == 1 and step.get("verify_cmd"):
                 return (
                     False,
-                    "FAILED tests/test_core.py::test_concurrent_burst - AssertionError: burst limit exceeded under parallel threads",
+                    "Simulated test failure to demonstrate a repair attempt.",
                 )
             if not step.get("verify_cmd"):
                 return (True, "Read-only review completed (no test command required).")
@@ -988,7 +1030,7 @@ class OrchestratorEngine:
                     thinking_tokens=110,
                     total_tokens=4390,
                 ),
-                error_message="Simulated 5h usage_limit_reached on gpt-6.3-astra (WIP checkpoint saved)",
+                error_message=f"Simulated 5h usage limit on {step['model']} (WIP checkpoint saved)",
                 reset_after_seconds=180,
             )
 
@@ -1011,11 +1053,7 @@ class OrchestratorEngine:
         out_tokens = 840 if step["effort"] in ("high", "xhigh") else 420
         think_tokens = int(out_tokens * 0.55)
 
-        text = (
-            f"Completed {step['title']} using pinned {step['model']} (effort={step['effort']})."
-            if step["role"] != "security_review"
-            else "Security Audit (read-only): 0 critical issues; 1 advisory warning — validate X-Forwarded-For against trusted_proxies before rate-limit keying."
-        )
+        text = f"Completed {step['title']} using pinned {step['model']} (effort={step['effort']})."
         return WorkerOutcome(
             status="SUCCESS",
             response_text=text,

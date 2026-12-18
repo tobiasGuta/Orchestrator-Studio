@@ -1,71 +1,66 @@
 version: 1
-
 server:
-  host: "127.0.0.1"
+  host: 127.0.0.1
   port: 8765
   allowed_hosts:
-    - "127.0.0.1:8765"
-    - "localhost:8765"
-    - "[::1]:8765"
-    - "127.0.0.1"
-    - "localhost"
+  - 127.0.0.1:8765
+  - localhost:8765
+  - '[::1]:8765'
+  - 127.0.0.1
+  - localhost
   allowed_origins:
-    - "http://127.0.0.1:8765"
-    - "http://localhost:8765"
-
+  - http://127.0.0.1:8765
+  - http://localhost:8765
 policy:
-  allow_model_fallback: false          # Strict pinning: never swap a role to another provider/model
-  allow_effort_downgrade: false        # Strict pinning: never reduce reasoning effort to save quota
-  on_quota_exhausted: "wait_and_resume"  # "checkpoint_and_pause" | "wait_and_resume"
-  quota_resume_buffer_sec: 90          # Safety buffer added after provider reset_time / resetsAt
-  max_retries_per_task: 2              # Max repair/escalation retries per step
-  max_consecutive_same_error: 2        # Stop early if verification fails with identical stderr
-  max_overload_retries: 3              # Bounded backoff for transient serverOverloaded / 5xx
-  turn_timeout_sec: 900                # External wall-clock cap (codex exec has no built-in cap)
-  require_plan_approval: true          # Pause after planning so UI can review/override effort
-
+  allow_model_fallback: false
+  allow_effort_downgrade: false
+  on_quota_exhausted: wait_and_resume
+  quota_resume_buffer_sec: 90
+  max_retries_per_task: 2
+  max_consecutive_same_error: 2
+  max_overload_retries: 3
+  turn_timeout_sec: 900
+  require_plan_approval: true
 providers:
   antigravity:
-    binary: "agy"
-    min_version: "1.5.28"
-    transport: "stream-json"           # Resident worker avoids 2.5x-7.2x cold-cache burn
+    binary: agy
+    min_version: 1.5.28
+    transport: stream-json
     keep_session_warm: true
     enable_sandbox: true
-    enforce_no_overage_credits: true   # Verifies useAiCredits=false & useG1Credits=false
+    enforce_no_overage_credits: true
     quota_cache_ttl_sec: 60
-
   openai:
-    binary: "codex"
-    min_version: "0.177.4"
-    transport: "exec-json"             # codex exec --json / resume + app-server quota probe
+    binary: codex
+    min_version: 0.177.4
+    transport: exec-json
     keep_session_warm: true
     quota_cache_ttl_sec: 60
-
 roles:
   planner:
-    provider: "antigravity"
-    model: "gemini-4-neon"
-    effort: "high"
-    sandbox: "read-only"               # Uses scoped read-only settings (avoids --mode plan hang)
+    name: Planner
+    description: Inspect the repository and plan a dependency graph.
+    instructions: ''
+    enabled: true
+    provider: antigravity
+    model: gemini-4-neon
+    effort: high
+    sandbox: read-only
     escalate_to: []
-
-  boilerplate:
-    provider: "antigravity"
-    model: "gemini-4-hydrogen"
-    effort: "low"
-    sandbox: "workspace-write"
-    escalate_to: ["medium"]
-
-  core_logic:
-    provider: "openai"
-    model: "gpt-6.3-astra"
-    effort: "medium"
-    sandbox: "workspace-write"
-    escalate_to: ["high", "xhigh"]
-
   security_review:
-    provider: "openai"
-    model: "gpt-6.3-astra"
-    effort: "xhigh"
-    sandbox: "read-only"
+    name: Security Review
+    description: Review changes for security and correctness risks.
+    instructions: ''
+    enabled: true
+    provider: openai
+    model: gpt-6.3-astra
+    effort: high
+    sandbox: read-only
     escalate_to: []
+profiles:
+  default:
+    name: Default
+    planner: planner
+    workers:
+    - security_review
+default_profile: default

@@ -55,9 +55,21 @@ agy conversations clean --older-than 30d --yes
 du -sh ~/.codex/log/ ~/.codex/sessions/
 ```
 
+## Roles and profiles
+
+Use **Role settings** to add or duplicate a role, set its permissions and model, and describe when the planner should use it. Instructions go to the role itself. Editing a shared role affects every profile that uses it. Duplicate it first for independent settings.
+
+Choose a profile in **New run**. Each profile needs one enabled read-only planner and at least one other enabled role as a worker. Save changes before launching. The planner can assign only enabled workers in the selected profile. Codex remains pinned to `gpt-6.3-astra`. Antigravity model discovery caches supported settings locally in `data/agy-models.json`.
+
+The browser can remember a saved profile for a repository path. This preference stays in that browser. Studio does not load instructions from repository configuration files.
+
+In `orchestrator.yaml`, profile entries reference role IDs. Configurations without profiles use the original `planner` role and the remaining roles as workers. API clients can pass a profile ID in the optional `profile` field of `POST /api/runs`. Omitting it selects `default_profile`.
+
+New runs save a copy of their roles and instructions. Resuming uses that copy even after configuration edits. Retrying starts a new run with the current saved profile.
+
 ## Running and resuming tasks
 
-Use Python 3.11 or newer. The local API permits changes to roles and policy. Edit provider and server settings in the YAML file and restart the server to apply them.
+Use Python 3.11 or newer. The local API permits changes to roles, profiles and policy. Edit provider and server settings in the YAML file and restart the server to apply them.
 
 Live plans may request `pytest`, `pytest -q`, `python3 -m pytest`, `npm test`, or `cargo test`. Each command requires approval even when plan approval is disabled. Approval covers retries of that step. These commands run repository code directly on the host, so only approve them for trusted repositories. API clients must include the ordered list of commands in `approved_commands` when approving a plan. A null command skips the test runner.
 

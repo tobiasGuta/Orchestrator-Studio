@@ -372,11 +372,15 @@ def test_parallel_readers_see_latest_checkpoint(orch, monkeypatch):
     async def run():
         orch.cfg.roles["boilerplate"].sandbox = "read-only"
         orch.db.create_run("r", ".", "goal", True, False)
-        orch._insert_plan_steps("r", [
-            task(role="core_logic"),
-            task(id="t2", depends_on=["t1"]),
-            task(id="t3", role="security_review", depends_on=["t1"]),
-        ], False)
+        orch._insert_plan_steps(
+            "r",
+            [
+                task(role="core_logic"),
+                task(id="t2", depends_on=["t1"]),
+                task(id="t3", role="security_review", depends_on=["t1"]),
+            ],
+            False,
+        )
         seen = {}
 
         async def execute(snapshot, step, **kwargs):
@@ -392,3 +396,133 @@ def test_parallel_readers_see_latest_checkpoint(orch, monkeypatch):
         assert seen == {"t2": "updated", "t3": "updated"}
 
     asyncio.run(run())
+
+
+def test_quota_readout_preserves_small_positive_fraction():
+    tiny = report(0.00001).to_dict()["buckets"][0]
+    assert tiny["remaining_fraction"] == 0.00001
+    assert report(0).to_dict()["buckets"][0]["remaining_fraction"] == 0
+
+
+def test_timeline_survives_stream_log_truncation(orch):
+    db = orch.db
+    db.create_run("sample", ".", "timeline", True, False)
+    with db.tx():
+        db.record_event("sample", "step_dispatched", {}, "sample:t1")
+        for i in range(305):
+            db.record_event("sample", "step_update", {"index": i}, "sample:t1")
+        db.record_event("sample", "verification_result", {"passed": True}, "sample:t1")
+    events = db.get_run("sample")["timeline"]
+    assert [event["kind"] for event in events] == ["step_dispatched", "verification_result"]
+    assert events[0]["created_at"] <= events[1]["created_at"]
+
+
+def custom_registry():
+    from backend.config import OrchestratorConfig
+
+    cfg = load_config().model_dump()
+    cfg["roles"] = {
+        "lead": dict(cfg["roles"]["planner"], instructions="Use a minimal plan."),
+        "docs": dict(cfg["roles"]["boilerplate"], name="Writer", instructions="Include examples."),
+        "off": dict(cfg["roles"]["core_logic"], enabled=False),
+        "outside": cfg["roles"]["security_review"],
+    }
+    cfg["profiles"] = {"guide": {"name": "Documentation", "planner": "lead", "workers": ["docs", "off"]}}
+    cfg["default_profile"] = "guide"
+    return OrchestratorConfig.model_validate(cfg)
+
+
+def test_profile_contract():
+    from backend.config import OrchestratorConfig
+
+    cfg = custom_registry()
+    active = cfg.snapshot()
+    assert active["workers"] == ["docs"]
+    for forbidden in ("lead", "off", "outside", "unknown"):
+        with pytest.raises(jsonschema.ValidationError):
+            engine.validate_plan({"summary": "test", "tasks": [task(role=forbidden)]}, active["workers"])
+    for invalid in (
+        {"planner": "docs"},
+        {"workers": ["off"]},
+        {"workers": ["docs", "docs"]},
+        {"workers": ["lead"]},
+        {"workers": ["missing"]},
+    ):
+        data = cfg.model_dump()
+        data["profiles"]["guide"].update(invalid)
+        with pytest.raises(ValueError):
+            OrchestratorConfig.model_validate(data)
+    with pytest.raises(ValueError):
+        cfg.snapshot("missing")
+
+
+def test_dynamic_profile_survives_quota_pause_and_config_replacement(orch, repo):
+    async def run():
+        orch.reload_config(custom_registry())
+
+        async def plan(*args, **kwargs):
+            assert "Use a minimal plan." in args[4]
+            schema = json.loads(args[5].read_text())
+            assert schema["properties"]["tasks"]["items"]["properties"]["role"]["enum"] == ["docs"]
+            return WorkerOutcome(
+                "SUCCESS", structured_output={"summary": "guide", "tasks": [task(role="docs")]}
+            )
+
+        orch.agy.run_structured_plan = AsyncMock(side_effect=plan)
+        orch.agy.execute_step = AsyncMock(return_value=WorkerOutcome("SUCCESS", response_text="done"))
+        orch.quota.get_quota.return_value = report(0)
+        rid = (
+            await orch.launch_run(str(repo), "Write a guide", profile="guide", require_approval=False)
+        )["id"]
+        await orch._run_tasks[rid]
+        assert orch.db.get_run(rid)["status"] == "PAUSED_QUOTA"
+        orch.reload_config(load_config())
+        orch.quota.get_quota.return_value = report(0.5)
+        await orch.resume_run(rid)
+        await orch._run_tasks[rid]
+        current = orch.db.get_run(rid)
+        assert current["status"] == "SUCCEEDED", current["error"]
+        assert current["profile"] == "guide"
+        assert [s["role"] for s in current["steps"]] == ["lead", "docs"]
+        assert "Include examples." in orch.agy.execute_step.await_args.kwargs["prompt"]
+        assert current["steps"][1]["role_name"] == "Writer"
+        assert orch.db.delete_history(rid)
+        assert orch.db.run_profile(rid) is None
+
+    asyncio.run(run())
+
+
+def test_discovery_cache_protects_codex(tmp_path, monkeypatch):
+    from backend import config
+
+    monkeypatch.setattr(config, "get_project_root", lambda: tmp_path)
+    monkeypatch.setattr(config, "MODEL_EFFORT_CATALOG", dict(config.MODEL_EFFORT_CATALOG))
+    config.remember_models({"custom-model": ["medium"], "gpt-6.3-astra": ["none"]})
+    assert config.restore_models() == ["custom-model"]
+    assert config.RoleConfig(provider="antigravity", model="custom-model", effort="medium")
+    assert "none" not in config.MODEL_EFFORT_CATALOG["gpt-6.3-astra"]
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_codex_schema_uses_final_message(monkeypatch, repo, valid):
+    plan = {"summary": "Fix totals", "tasks": [task()]}
+    messages = ["Checking files", json.dumps(plan)]
+    if not valid:
+        messages.append("invalid final reply")
+    frames = [
+        {"type": "item.completed", "item": {"type": "agent_message", "text": text}}
+        for text in messages
+    ]
+    frames.append({"type": "turn.completed"})
+    output = "\n".join(json.dumps(frame) for frame in frames)
+    fake_cli(monkeypatch, codex, f"import sys;sys.stdin.read();print({output!r})")
+    adapter = codex.CodexAdapter(load_config())
+    result = asyncio.run(
+        adapter.execute_step(
+            "r", "s", str(repo), "gpt-6.3-astra", "high", "read-only", "plan", None,
+            AsyncMock(), AsyncMock(), output_schema_path=get_project_root() / "plan.schema.json",
+        )
+    )
+    assert result.status == ("SUCCESS" if valid else "HARD_ERROR")
+    if valid:
+        assert result.structured_output == plan

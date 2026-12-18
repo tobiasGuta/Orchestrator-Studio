@@ -4,6 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Orchestrator Studio — Cross-Subscription Local Control Plane</title>
+    <script src="/assets/prism.min.js" data-manual></script>
     <script src="/assets/theme.js"></script>
     <link rel="stylesheet" href="/assets/studio.css" />
   </head>
@@ -25,6 +26,7 @@
             <svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#shield-check" /></svg> Checking
             setup
           </button>
+          <button id="alerts" class="icon" aria-label="Enable desktop notifications"></button>
           <button
             id="appearanceButton"
             class="icon"
@@ -102,16 +104,25 @@
                 >
               </div>
             </div>
-            <div class="field">
-              <label for="repoPath">Repository path</label>
-              <div class="row">
-                <span class="path"
-                  ><svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#folder-git-2" /></svg>
-                  <input id="repoPath" value="." placeholder="/path/to/repo" />
-                </span>
-                <button id="browseRepo" aria-haspopup="dialog">Browse…</button>
+            <div class="profileRow">
+              <div class="field">
+                <label for="profileSelect">Orchestration profile</label>
+                <select id="profileSelect"></select>
+              </div>
+              <div class="field">
+                <label for="repoPath">Repository path</label>
+                <div class="row">
+                  <span class="path"
+                    ><svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#folder-git-2" /></svg>
+                    <input id="repoPath" value="." placeholder="/path/to/repo" />
+                  </span>
+                  <button id="browseRepo" aria-haspopup="dialog">Browse…</button>
+                </div>
               </div>
             </div>
+            <label class="remember"
+              ><input type="checkbox" id="rememberProfile" />Remember profile for this path</label
+            >
             <dialog id="picker" aria-labelledby="pickerTitle">
               <div class="row">
                 <h2 id="pickerTitle">Select repository</h2>
@@ -143,10 +154,11 @@
                 placeholder="Describe what you want the agents to build or fix…"
               ></textarea>
             </label>
+            <div id="quotaWarning" role="status" hidden></div>
             <div class="row launch">
               <div class="tools">
                 <label><input id="chkApproval" type="checkbox" checked />Require approval</label
-                ><label id="pauseOption" title="Pause the second step to test quota recovery"
+                ><label id="pauseOption" title="Simulate a pause during execution to test quota recovery"
                   ><input id="chkSimPause" type="checkbox" />Simulate quota pause</label
                 >
               </div>
@@ -187,6 +199,9 @@
                 <svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#terminal" /></svg> Live
                 stream
               </button>
+              <button class="tab" data-tab="timeline">
+                <svg class="ico"><use href="/assets/icons.svg#gantt-chart" /></svg>Timeline
+              </button>
               <button class="tab" data-tab="usage">
                 <svg class="ico"><use href="/assets/icons.svg#chart-column" /></svg> Usage
               </button>
@@ -201,6 +216,7 @@
                 <svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#file-code" /></svg> YAML
               </button>
             </div>
+            <div id="tab-timeline" style="display: none">No tasks yet.</div>
             <div id="tab-usage" style="display: none">No usage yet.</div>
             <div id="tab-stream" class="log-box">Waiting for events…</div>
             <div id="tab-diff" class="log-box" style="display: none">No changes yet.</div>
@@ -219,7 +235,40 @@
                 <svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#save" /></svg> Save
               </button>
             </div>
+            <div class="registryActions">
+              <button id="editProfile">Edit profile</button><button id="addProfile">+ Profile</button
+              ><button id="addRole">+ Role</button>
+            </div>
+            <small>Roles are shared across profiles.</small>
+            <div id="draftNote" hidden>Unsaved changes <button id="discardRoles">Discard</button></div>
             <div id="rolesContainer"></div>
+            <dialog id="profileEditor">
+              <form id="profileForm">
+                <div class="row">
+                  <h2 id="profileTitle"></h2>
+                  <button type="button" id="closeProfile">Cancel</button>
+                </div>
+                <label class="field"
+                  >Profile name<input
+                    id="profileName"
+                    required
+                    maxlength="64"
+                    placeholder="e.g. Backend review"
+                /></label>
+                <label class="field"
+                  >Planner · enabled read-only roles<select id="profilePlanner"></select
+                ></label>
+                <fieldset>
+                  <legend>Available workers</legend>
+                  <div id="profileWorkers"></div>
+                </fieldset>
+                <label class="remember"><input id="isDefault" type="checkbox" />Default for new runs</label>
+                <div class="row">
+                  <button id="deleteProfile" type="button" class="err">Delete profile</button
+                  ><button class="primary">Apply changes</button>
+                </div>
+              </form>
+            </dialog>
           </section>
           <section class="card history">
             <div class="row">
@@ -240,7 +289,7 @@
         config: null,
         yaml: "",
         catalog: {},
-        providerModels: { antigravity: [], openai: ["gpt-6.3-astra"] },
+        providerModels: { antigravity: [], openai: [] },
         runs: [],
         activeRunId: null,
         activeRun: null,
@@ -322,6 +371,7 @@
       $("cancelPicker").onclick = $("closePicker").onclick = () => $("picker").close();
       $("chooseRepo").onclick = () => {
         $("repoPath").value = folder.path;
+        restoreProject();
         $("picker").close();
       };
       $("picker").onclose = () => {
@@ -349,6 +399,7 @@
           if (msg.data === "pong") return;
           const data = JSON.parse(msg.data);
           if (data.type === "run_state" && data.run) {
+            notifyRun(data.run);
             upsertRunSummary(data.run);
             if (state.activeRunId === data.run.id) {
               state.activeRun = data.run;
@@ -367,6 +418,8 @@
             renderQuotas(data.quotas);
           } else if (data.type === "config_updated") {
             state.config = data.config;
+            savedConfig = structuredClone(data.config);
+            showQuotaWarning();
             state.yaml = data.yaml;
             renderRoles();
             renderYaml();
@@ -396,8 +449,11 @@
           api("/api/runs"),
         ]);
         state.catalog = cfgData.model_catalog || {};
-        state.providerModels = cfgData.provider_models || { antigravity: [], openai: ["gpt-6.3-astra"] };
+        state.providerModels = cfgData.provider_models || { antigravity: [], openai: [] };
         state.config = cfgData.config;
+        savedConfig = structuredClone(state.config);
+        restoreProject();
+        showQuotaWarning();
         state.yaml = cfgData.yaml;
         state.runs = runsData.runs || [];
         renderHealth(health.preflight);
@@ -439,8 +495,8 @@
               const pct = Math.min(100, Math.max(0, Number(b.remaining_pct) || 0));
               const reset = b.reset_time ? new Date(b.reset_time).toLocaleString() : "";
               return `<div class="metric" title="${esc(b.bucket_id)}${reset ? " · Resets " + esc(reset) : ""}">
-             <div class="row"><span>${esc({ "5h": "5-hour", weekly: "Weekly" }[b.window_type] || b.window_type)}</span><b>${b.disabled ? "Off" : b.remaining_pct == null ? "—" : pct + "%"}</b></div>
-             <div class="track"><div class="${pct < 10 ? "low" : ""}" style="width:${b.disabled ? 0 : pct}%"></div></div>
+             <div class="row"><span>${esc({ "5h": "5-hour", weekly: "Weekly" }[b.window_type] || b.window_type)}</span><b>${b.disabled ? "Off" : b.remaining_pct == null ? "—" : percent(b)}</b></div>
+             <div class="track"><div class="${pct < 10 ? "low" : ""}" style="width:${b.disabled ? 0 : pct}%;min-width:${!b.disabled && b.remaining_fraction > 0 ? 2 : 0}px"></div></div>
 ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></small>` : ""}</div>`;
             };
             return `<section class="card providerCard ${ag ? "agy" : "codex"}">
@@ -488,30 +544,241 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
       function renderQuotas(quotas) {
         reports = quotas;
         $("updated").textContent =
-          "Updated " + new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+          "Checked " +
+          new Date(
+            Math.min(...Object.values(quotas).map((q) => q.captured_at || Date.now() / 1000)) * 1000,
+          ).toLocaleTimeString();
+        showQuotaWarning();
         renderProviders();
       }
 
+      let selectedProfile = "",
+        savedConfig = null;
+      const roleLabel = (id, r) => r.name || id.replaceAll("_", " ");
+      function profileOptions(items, selected) {
+        return items
+          .map(
+            ([id, label]) =>
+              `<option value="${esc(id)}" ${id === selected ? "selected" : ""}>${esc(label)}</option>`,
+          )
+          .join("");
+      }
+      function keyFor(name, registry) {
+        const base = name
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "_")
+          .replace(/^_+|_+$/g, "")
+          .slice(0, 54);
+        const stem = /^[a-z]/.test(base) ? base : "custom_" + base;
+        let id = stem;
+        for (let i = 2; Object.hasOwn(registry, id); i++) id = stem + "_" + i;
+        return id;
+      }
+      function selectedRoles(config, id) {
+        const p = config?.profiles[id];
+        if (!p) return {};
+        return Object.fromEntries(
+          [p.planner, ...p.workers].filter((k) => config.roles[k]?.enabled).map((k) => [k, config.roles[k]]),
+        );
+      }
+      function rememberKey() {
+        return "studio.profile:" + $("repoPath").value.trim();
+      }
+      function remembered() {
+        try {
+          return localStorage.getItem(rememberKey());
+        } catch {
+          return null;
+        }
+      }
+      function restoreProject() {
+        if (!state.config) return;
+        const key = remembered();
+        if (key && Object.hasOwn(state.config.profiles, key)) selectedProfile = key;
+        else if (!selectedProfile || $("rememberProfile").checked) selectedProfile = state.config.default_profile;
+        renderRoles();
+      }
+      $("repoPath").addEventListener("change", restoreProject);
+      $("rememberProfile").onchange = (e) => {
+        try {
+          if (e.target.checked) localStorage.setItem(rememberKey(), selectedProfile);
+          else localStorage.removeItem(rememberKey());
+        } catch {
+          e.target.checked = false;
+          alert("Browser storage unavailable");
+        }
+      };
+      $("profileSelect").onchange = (e) => {
+        selectedProfile = e.target.value;
+        renderRoles();
+      };
+      function updateProfiles() {
+        const cfg = state.config;
+        if (!Object.hasOwn(cfg.profiles, selectedProfile)) selectedProfile = cfg.default_profile;
+        $("profileSelect").innerHTML = profileOptions(
+          Object.entries(cfg.profiles).map(([id, p]) => [
+            id,
+            p.name + (id === cfg.default_profile ? " · default" : ""),
+          ]),
+          selectedProfile,
+        );
+        $("rememberProfile").checked = remembered() === selectedProfile;
+        $("rememberProfile").disabled = !savedConfig?.profiles[selectedProfile];
+        savedRoles = selectedRoles(savedConfig, selectedProfile);
+        showQuotaWarning();
+        markDraft();
+      }
+      function markDraft() {
+        const dirty = JSON.stringify(state.config) !== JSON.stringify(savedConfig);
+        $("draftNote").hidden = !dirty;
+        $("discardRoles").hidden = !dirty;
+      }
+      $("discardRoles").onclick = () => {
+        state.config = structuredClone(savedConfig);
+        renderRoles();
+      };
+      function editProfile(create) {
+        const { profiles, roles } = state.config;
+        const original = profiles[selectedProfile];
+        const plannerSelect = $("profilePlanner");
+        const planners = Object.entries(roles).filter(([, r]) => r.enabled && r.sandbox === "read-only");
+        if (!planners.length) return alert("Enable a read-only role to use as planner.");
+        $("profileTitle").textContent = create ? "New profile" : "Edit profile";
+        $("profileName").value = create ? "" : original.name;
+        plannerSelect.innerHTML = profileOptions(
+          planners.map(([id, r]) => [id, roleLabel(id, r)]),
+          original.planner,
+        );
+        $("isDefault").checked = !create && state.config.default_profile === selectedProfile;
+        $("isDefault").disabled = $("isDefault").checked;
+        $("deleteProfile").hidden = create || Object.keys(profiles).length === 1;
+        const members = new Set(original.workers);
+        function draw() {
+          $("profileWorkers").innerHTML = Object.entries(roles)
+            .filter(([id]) => id !== plannerSelect.value)
+            .map(
+              ([id, r]) =>
+                `<label><input type="checkbox" value="${esc(id)}" ${members.has(id) ? "checked" : ""}>${logo(r.provider)}<span>${esc(roleLabel(id, r))}<small>${esc(r.model)} · ${r.enabled ? esc(r.sandbox) : "Disabled"}</small></span></label>`,
+            )
+            .join("");
+        }
+        $("profileWorkers").onchange = (e) =>
+          e.target.checked ? members.add(e.target.value) : members.delete(e.target.value);
+        plannerSelect.onchange = draw;
+        draw();
+        $("profileForm").onsubmit = (e) => {
+          e.preventDefault();
+          const name = $("profileName").value.trim(),
+            planner = plannerSelect.value;
+          const workers = [...members].filter((k) => k !== planner);
+          if (!name || !workers.some((k) => roles[k].enabled))
+            return alert("Enter a name and select at least one enabled worker.");
+          if (create) selectedProfile = keyFor(name, profiles);
+          profiles[selectedProfile] = { name, planner, workers };
+          if ($("isDefault").checked) state.config.default_profile = selectedProfile;
+          $("profileEditor").close();
+          renderRoles();
+        };
+        $("profileEditor").showModal();
+      }
+      $("editProfile").onclick = () => editProfile(false);
+      $("addProfile").onclick = () => editProfile(true);
+      $("deleteProfile").onclick = () => {
+        if (!confirm("Delete this profile? Its roles and past runs will remain.")) return;
+        const c = state.config;
+        delete c.profiles[selectedProfile];
+        if (c.default_profile === selectedProfile) c.default_profile = Object.keys(c.profiles)[0];
+        selectedProfile = c.default_profile;
+        $("profileEditor").close();
+        renderRoles();
+      };
+      function addRole(source) {
+        const c = state.config,
+          p = c.profiles[selectedProfile];
+        const name = prompt(
+          source ? "Name the duplicate" : "New role name",
+          source ? roleLabel(source, c.roles[source]) + " copy" : "",
+        )?.trim();
+        if (!name) return;
+        const id = keyFor(name, c.roles);
+        const r = structuredClone(c.roles[source || p.workers.find((k) => c.roles[k].enabled) || p.planner]);
+        if (!source) {
+          r.description = "";
+          r.instructions = "";
+          r.sandbox = "read-only";
+          r.escalate_to = [];
+        }
+        c.roles[id] = { ...r, name, enabled: true };
+        p.workers.push(id);
+        renderRoles();
+        const panel = $("rolesContainer").querySelector(`[data-name="${id}"]`);
+        panel.open = true;
+        panel.querySelector("input").focus();
+      }
+      $("addRole").onclick = () => addRole();
+      $("rolesContainer").onclick = (e) => {
+        const action = e.target.closest("[data-role-action]")?.dataset.roleAction;
+        if (!action) return;
+        const id = e.target.closest("details").dataset.name;
+        const { profiles, roles } = state.config;
+        if (action === "copy") return addRole(id);
+        const affected = Object.values(profiles).filter((p) => p.planner === id || p.workers.includes(id));
+        if (affected.some((p) => p.planner === id))
+          return alert(
+            "Assign a different planner first in: " +
+              affected
+                .filter((p) => p.planner === id)
+                .map((p) => p.name)
+                .join(", "),
+          );
+        if (roles[id].enabled && affected.some((p) => !p.workers.some((k) => k !== id && roles[k].enabled)))
+          return alert("Each profile needs an enabled worker. Add a replacement first.");
+        if (action === "toggle") roles[id].enabled = !roles[id].enabled;
+        else {
+          if (!confirm("Remove " + roleLabel(id, roles[id]) + " from the registry and all profiles?")) return;
+          for (const p of affected) p.workers = p.workers.filter((k) => k !== id);
+          delete roles[id];
+        }
+        renderRoles();
+      };
+      $("rolesContainer").oninput = (e) => {
+        const { role, field } = e.target.dataset;
+        if (["name", "description", "instructions"].includes(field)) {
+          state.config.roles[role][field] = e.target.value;
+          e.target.closest("details").querySelector("strong").textContent = roleLabel(
+            role,
+            state.config.roles[role],
+          );
+          markDraft();
+        }
+      };
+
+      $("closeProfile").onclick = () => $("profileEditor").close();
       function renderRoles() {
+        if (state.config) updateProfiles();
         if (!state.config) return;
         const expanded = new Set(
           [...document.querySelectorAll("details[open]")].map((el) => el.dataset.name),
         );
         const html = Object.entries(state.config.roles)
           .map(([name, r]) => {
-            let models =
-              r.provider === "openai"
-                ? ["gpt-6.3-astra"]
-                : state.providerModels.antigravity && state.providerModels.antigravity.length
-                  ? [...state.providerModels.antigravity]
-                  : Object.keys(state.catalog).filter((m) => m !== "gpt-6.3-astra");
-            if (r.provider === "antigravity" && r.model && !models.includes(r.model)) {
-              models.unshift(r.model);
-            }
+            const p = state.config.profiles[selectedProfile];
+            const badge = !r.enabled
+              ? "Disabled"
+              : p.planner === name
+                ? "Planner"
+                : p.workers.includes(name)
+                  ? "Worker"
+                  : "Outside profile";
+            const models = [...(state.providerModels[r.provider] || [])];
+            if (!models.includes(r.model)) models.unshift(r.model);
             const efforts = state.catalog[r.model] || ["low", "medium", "high", "xhigh"];
             return `
           <details data-name="${esc(name)}" ${expanded.has(name) ? "open" : ""}>
-            <summary>${logo(r.provider)}<span><strong>${esc(name.replaceAll("_", " "))}</strong><small>${esc(r.model)}</small></span><em>${esc(r.effort)}</em><svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#chevron-down"/></svg></summary>
+            <summary>${logo(r.provider)}<span><strong>${esc(roleLabel(name, r))}</strong><small>${badge} · ${esc(r.model)}</small></span><em>${esc(r.effort)}</em><svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#chevron-down"/></svg></summary>
+            <label class="field">Role name · ${esc(name)}<input type="text" data-role="${esc(name)}" data-field="name" value="${esc(r.name)}" maxlength="64"></label>
+            <label class="field">Responsibility shown to planner<textarea data-role="${esc(name)}" data-field="description" maxlength="500" rows="2">${esc(r.description)}</textarea></label>
+            <label class="field">Agent instructions<textarea data-role="${esc(name)}" data-field="instructions" maxlength="8000" rows="3">${esc(r.instructions)}</textarea></label>
             <div class="grid-2">
               <label class="field">Provider
                 <select data-role="${esc(name)}" data-field="provider">
@@ -530,7 +797,7 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
                 </select>
               </label>
               <label class="field">Sandbox
-                <select data-role="${esc(name)}" data-field="sandbox">
+                <select data-role="${esc(name)}" data-field="sandbox" ${Object.values(state.config.profiles).some((profile) => profile.planner === name) ? 'disabled title="Planners must stay read-only"' : ""}>
                   <option value="read-only" ${r.sandbox === "read-only" ? "selected" : ""}>read-only</option>
                   <option value="workspace-write" ${r.sandbox === "workspace-write" ? "selected" : ""}>workspace-write</option>
                 </select>
@@ -539,6 +806,7 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
             <label class="field" style="margin-top:6px;">Escalation Ladder (comma-separated, same model)
               <input type="text" value="${esc((r.escalate_to || []).join(", "))}" data-role="${esc(name)}" data-field="escalate_to" placeholder="high, xhigh" />
             </label>
+          <div class="registryActions"><button data-role-action="copy">Duplicate</button><button data-role-action="toggle">${r.enabled ? "Disable" : "Enable"}</button><button data-role-action="remove">Delete</button></div>
           </details>
         `;
           })
@@ -550,9 +818,7 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
         const r = state.config.roles[roleName];
         if (field === "provider") {
           r.provider = val;
-          const agyDefault =
-            (state.providerModels.antigravity && state.providerModels.antigravity[0]) || "gemini-4-neon";
-          r.model = val === "openai" ? "gpt-6.3-astra" : agyDefault;
+          r.model = state.providerModels[val][0];
           const allowed = state.catalog[r.model] || ["low", "medium", "high"];
           if (!allowed.includes(r.effort)) r.effort = allowed[0];
           r.escalate_to = (r.escalate_to || []).filter((x) => allowed.includes(x));
@@ -580,9 +846,12 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
         try {
           const data = await api("/api/config", { method: "PUT", body: JSON.stringify(state.config) });
           state.config = data.config;
+          savedConfig = structuredClone(data.config);
+          showQuotaWarning();
           state.yaml = data.yaml;
           renderYaml();
-          alert("Saved strict-pinned config to orchestrator.yaml");
+          renderRoles();
+          alert("Saved roles and profiles to orchestrator.yaml");
         } catch (e) {
           alert("Config validation error: " + e.message);
         }
@@ -621,7 +890,7 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
           <div class="run-goal">${esc(r.goal)}</div>
         </button>
         <div class="historyActions" data-id="${esc(r.id)}">
-          <small>${r.simulate ? "Dry run" : "Live"}</small>
+          <small>${r.simulate ? "Dry run" : "Live"} · ${esc(r.profile_name || "Legacy")}</small>
           <button data-op="rename">${icon("pencil")}Rename</button>
           ${["FAILED", "SUCCEEDED"].includes(r.status) ? `<button data-op="retry">${icon("rotate-cw")}Retry</button><button data-op="delete">${icon("trash-2")}Delete</button>` : ""}
         </div></div>
@@ -650,13 +919,15 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
         if (!$("goalInput").value.trim()) return $("goalInput").focus();
         try {
           const body = {
+            profile: selectedProfile,
             repo_path: $("repoPath").value.trim() || ".",
             goal: $("goalInput").value.trim(),
             require_approval: $("chkApproval").checked,
             simulate: $("chkSimulate").checked,
             simulate_quota_pause: $("chkSimPause").checked,
           };
-          const data = await api("/api/runs", { method: "POST", body: JSON.stringify(body) });
+          const data = await startChecked(body);
+          if (!data) return;
           upsertRunSummary(data.run);
           await selectRun(data.run.id);
         } catch (e) {
@@ -729,6 +1000,7 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
         $("activeRunMeta").innerHTML = `
         <span class="pill ${statusPillClass(r.status)}">${esc(r.status)}</span>
         ${r.simulate ? '<span class="pill">DRY-RUN</span>' : ""}
+        ${r.profile_name ? `<span class="pill">${esc(r.profile_name)}</span>` : ""}
         ${r.branch_name ? `<span class="pill mono">branch: ${esc(r.branch_name)}</span>` : ""}
         ${r.worktree_path ? `<span class="pill mono">worktree: ${esc(r.worktree_path)}</span>` : ""}
         ${r.wip_commit_sha ? `<span class="pill mono">WIP: ${esc(r.wip_commit_sha.slice(0, 8))}</span>` : ""}
@@ -737,6 +1009,7 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
         const steps = r.steps || [];
         renderGraph(steps);
         renderUsage(steps, r.simulate);
+        if (state.activeTab === "timeline") renderTimeline();
         if (!steps.length) {
           $("dagGrid").innerHTML =
             `<div style="color:var(--muted);">${r.error ? "Error: " + esc(r.error) : "Waiting for planner output..."}</div>`;
@@ -803,6 +1076,7 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
             $(key).replaceChildren();
           $("dagGrid").innerHTML = initialGrid;
           $("tab-diff").textContent = "No changes yet.";
+          $("tab-timeline").textContent = "No tasks yet.";
           $("tab-usage").textContent = "No usage yet.";
           renderStream();
           renderVerifyTab();
@@ -838,18 +1112,25 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
             await api(url, { method: "DELETE" });
             removeHistory(id);
           } else {
+            const retryProfile = r.profile || selectedProfile;
+            if (!Object.hasOwn(state.config.profiles, retryProfile))
+              return alert("This profile was deleted. Choose another profile under New run.");
             const mode = r.simulate ? "dry run" : "LIVE run using subscription quota";
-            if (!confirm(`Start a new ${mode} with current role settings?\n${r.repo_path}\n${r.goal}`))
+            if (
+              !confirm(
+                `Start a new ${mode} using current settings for ${state.config.profiles[retryProfile].name}?\n${r.repo_path}\n${r.goal}`,
+              )
+            )
               return;
-            const { run } = await api("/api/runs", {
-              method: "POST",
-              body: JSON.stringify({
-                goal: r.goal,
-                repo_path: r.repo_path,
-                simulate: r.simulate,
-                require_approval: r.require_approval,
-              }),
+            const result = await startChecked({
+              profile: r.profile || selectedProfile,
+              goal: r.goal,
+              repo_path: r.repo_path,
+              simulate: r.simulate,
+              require_approval: r.require_approval,
             });
+            if (!result) return;
+            const { run } = result;
             upsertRunSummary(run);
             await selectRun(run.id);
           }
@@ -876,6 +1157,7 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
         if (e.key === "Escape" && document.body.classList.contains("monitorOpen")) expandMonitor();
       });
 
+      const moving = new Set(["RUNNING", "VERIFICATION_GATE", "PREFLIGHT"]);
       function renderGraph(steps) {
         const graph = $("graph");
         if (!steps.length) {
@@ -921,11 +1203,11 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
               x - a > 36
                 ? `M${a} ${b} h14 V7 H${x - 16} V${end} H${x}`
                 : `M${a} ${b} C${a + 23} ${b} ${x - 23} ${end} ${x} ${end}`;
-            edges += `<path class="${focusStep === id || focusStep === s.task_id ? "linked" : ""}" d="${path}" marker-end="url(#arrow)"/>`;
+            edges += `<path class="${moving.has(s.status) || moving.has(steps.find((step) => step.task_id === id)?.status) ? "flowing" : ""} ${focusStep === id || focusStep === s.task_id ? "linked" : ""}" d="${path}" marker-end="url(#arrow)"/>`;
           }
           const label = s.status.replaceAll("_", " ").toLowerCase();
           nodes += `<button class="node ${esc(s.status)}" style="left:${x}px;top:${y}px" data-node="${esc(s.task_id)}" aria-pressed="${focusStep === s.task_id}" title="${esc(s.title)} · Depends on: ${esc(s.depends_on.join(", ") || "none")}">
-   <span>${logo(s.provider)}${esc(s.task_id)} · ${esc(s.role.replaceAll("_", " "))}</span><strong>${esc(s.title)}</strong><small>${esc(label)}</small></button>`;
+   <span>${logo(s.provider)}${esc(s.task_id)} · ${esc(s.role_name || s.role.replaceAll("_", " "))}</span><strong>${esc(s.title)}</strong><small>${esc(label)}</small></button>`;
         }
         graph.innerHTML = `<div class="row"><b>Task graph</b><progress max="${steps.length}" value="${done}"></progress><small>${done} / ${steps.length} complete</small><button class="icon" data-node="">All tasks</button></div>
  <div class="graphScroll"><div class="plot" style="width:${width}px;height:${height}px"><svg width="${width}" height="${height}"><defs><marker id="arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><polygon points="0,0 6,3 0,6" fill="var(--muted)"/></marker></defs>${edges}</svg>${nodes}</div></div>`;
@@ -955,7 +1237,7 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
  <table><thead><tr><th>Agent</th><th>Input</th><th>Output</th><th>Cached</th><th>Cache hit</th><th>Total</th></tr></thead><tbody>${steps
    .map((s) => {
      const u = s.token_usage || {};
-     return `<tr><td>${logo(s.provider)} ${esc(s.task_id)} · ${esc(s.role.replaceAll("_", " "))}<small>${esc(s.model)}</small></td><td>${fmt(u.input_tokens)}</td><td>${fmt(u.output_tokens)}</td><td>${fmt(u.cache_read_tokens)}</td><td>${cacheRate(s)}</td><td>${fmt(u.total_tokens)}</td></tr>`;
+     return `<tr><td>${logo(s.provider)} ${esc(s.task_id)} · ${esc(s.role_name || s.role.replaceAll("_", " "))}<small>${esc(s.model)}</small></td><td>${fmt(u.input_tokens)}</td><td>${fmt(u.output_tokens)}</td><td>${fmt(u.cache_read_tokens)}</td><td>${cacheRate(s)}</td><td>${fmt(u.total_tokens)}</td></tr>`;
    })
    .join(
      "",
@@ -1056,25 +1338,274 @@ ${s.verify_output}`
           .join("\n\n------------------------------------------------------------\n\n");
       }
 
-      async function loadDiff(runId) {
-        const data = await api(`/api/runs/${runId}/diff`);
-        if (runId !== state.activeRunId) return;
-        const lines = (data.diff || "")
-          .split("\n")
-          .map((line) => {
-            if (line.startsWith("+") && !line.startsWith("+++"))
-              return `<div class="diff-add">${esc(line)}</div>`;
-            if (line.startsWith("-") && !line.startsWith("---"))
-              return `<div class="diff-del">${esc(line)}</div>`;
-            if (line.startsWith("@@") || line.startsWith("diff --git"))
-              return `<div class="diff-hunk">${esc(line)}</div>`;
-            return `<div>${esc(line)}</div>`;
-          })
-          .join("");
-        $("tab-diff").innerHTML =
-          `<div style="color:var(--muted);margin-bottom:8px;">${esc(data.stat || "No diff yet.")}</div>${lines}`;
+      let savedRoles = {},
+        launching = false;
+      function percent(b) {
+        return b.remaining_fraction > 0 && b.remaining_fraction < 0.001 ? "<0.1%" : b.remaining_pct + "%";
+      }
+      function quotaIssues() {
+        const warnings = new Set();
+        for (const { provider, model } of Object.values(savedRoles)) {
+          const report = reports[provider];
+          const poolName =
+            provider === "openai"
+              ? "Codex"
+              : /claude|gpt/i.test(model)
+                ? "Claude and GPT models"
+                : "Gemini Models";
+          const relevant =
+            report?.buckets?.filter(
+              (b) =>
+                !b.disabled &&
+                (provider === "openai" || b.pool_name.toLowerCase() === poolName.toLowerCase()),
+            ) || [];
+          if (!report?.ok || !relevant.length) {
+            warnings.add(poolName + ": quota unavailable");
+            continue;
+          }
+          for (const b of relevant) {
+            if (b.remaining_fraction <= 0.05)
+              warnings.add(
+                poolName +
+                  " · " +
+                  b.window_type +
+                  " · " +
+                  (b.remaining_fraction === 0 ? "exhausted" : percent(b) + " remaining"),
+              );
+          }
+        }
+        return [...warnings];
+      }
+      function showQuotaWarning() {
+        const warnings = quotaIssues();
+        const el = $("quotaWarning");
+        el.hidden = $("chkSimulate").checked || !warnings.length;
+        el.textContent = warnings.join("\n") + "\nAffected tasks may pause until quota returns.";
+      }
+      async function startChecked(body) {
+        if (launching) return;
+        if (!savedConfig || JSON.stringify(savedConfig) !== JSON.stringify(state.config))
+          throw new Error("Save or discard the role changes first.");
+        if (!Object.hasOwn(savedConfig.profiles, body.profile))
+          throw new Error("Profile no longer exists. Select a new profile and launch a new run.");
+        launching = true;
+        const button = document.querySelector('[data-action="launchRun"]');
+        button.disabled = true;
+        try {
+          if (!body.simulate) {
+            const [fresh, config] = await Promise.all([api("/api/quota?force=true"), api("/api/config")]);
+            if (!Object.hasOwn(config.config.profiles, body.profile))
+              throw new Error("Profile no longer exists.");
+            savedRoles = selectedRoles(config.config, body.profile);
+            renderQuotas(fresh);
+            const warnings = quotaIssues();
+            if (
+              warnings.length &&
+              !confirm(warnings.join("\n") + "\n\nAffected tasks may pause. Start this live run anyway?")
+            )
+              return;
+          }
+          return await api("/api/runs", { method: "POST", body: JSON.stringify(body) });
+        } finally {
+          savedRoles = selectedRoles(savedConfig, selectedProfile);
+          showQuotaWarning();
+          launching = false;
+          button.disabled = false;
+        }
       }
 
+      const bell = $("alerts");
+      let alertsOn = false;
+      try {
+        alertsOn =
+          localStorage.getItem("studio.alerts") === "on" && window.Notification?.permission === "granted";
+      } catch {}
+      function updateBell() {
+        bell.innerHTML = icon(alertsOn ? "bell-ring" : "bell");
+        bell.setAttribute("aria-pressed", String(alertsOn));
+        bell.title = (alertsOn ? "Disable" : "Enable") + " desktop notifications";
+        bell.setAttribute("aria-label", bell.title);
+      }
+      updateBell();
+      bell.onclick = async () => {
+        try {
+          if (!window.Notification) throw new Error("Desktop notifications are unavailable in this browser.");
+          if (!alertsOn && (await Notification.requestPermission()) !== "granted")
+            throw new Error("Allow notifications in your browser's site settings to enable alerts.");
+          alertsOn = !alertsOn;
+          updateBell();
+          localStorage.setItem("studio.alerts", alertsOn ? "on" : "off");
+        } catch (err) {
+          showError(err);
+        }
+      };
+      const observed = new Map();
+      function notifyRun(r) {
+        const before = observed.get(r.id) || state.runs.find((item) => item.id === r.id)?.status;
+        observed.set(r.id, r.status);
+        const label = {
+          AWAITING_APPROVAL: "Approval required",
+          SUCCEEDED: "Run completed",
+          FAILED: r.error === "Cancelled by operator" ? "Run cancelled" : "Run failed",
+        }[r.status];
+        if (!alertsOn || !label || before === r.status) return;
+        try {
+          const n = new Notification((r.simulate ? "Dry run · " : "") + label, {
+            body: r.display_name || r.id,
+            tag: r.id,
+          });
+          n.onclick = () => {
+            window.focus();
+            selectRun(r.id).catch(showError);
+            n.close();
+          };
+        } catch {
+          alertsOn = false;
+          updateBell();
+        }
+      }
+
+      function duration(ms) {
+        const seconds = Math.max(0, ms / 1000);
+        return seconds < 60
+          ? seconds.toFixed(1) + "s"
+          : Math.floor(seconds / 60) + "m " + Math.floor(seconds % 60) + "s";
+      }
+      function renderTimeline() {
+        const run = state.activeRun;
+        if (!run) return;
+        let interrupted = false;
+        const entries = new Map(run.steps.map((s) => [s.id, []]));
+        for (const ev of run.timeline || []) {
+          const id = ev.kind === "plan_generated" ? run.id + ":plan" : ev.step_id;
+          const time = Date.parse(ev.created_at);
+          if (ev.kind === "step_dispatched") entries.get(id)?.push({ start: time });
+          else {
+            const targets = id ? [entries.get(id)] : entries.values();
+            for (const spans of targets) {
+              const last = spans?.at(-1);
+              if (last && !last.end) {
+                if (ev.kind === "attempt_interrupted") {
+                  spans.pop();
+                  interrupted = true;
+                } else last.end = time;
+              }
+            }
+          }
+        }
+        const now = Date.now();
+        const rows = run.steps.map((s) => {
+          const spans = entries.get(s.id);
+          for (const span of spans)
+            span.end ??= moving.has(s.status) && span === spans.at(-1) ? now : Date.parse(s.updated_at);
+          return { s, spans };
+        });
+        const all = rows.flatMap((r) => r.spans);
+        const start = Math.min(...all.map((x) => x.start));
+        const range = Math.max(1, ...all.map((x) => x.end - start));
+        $("tab-timeline").innerHTML =
+          `<div class="row"><b>Agent execution</b><small>${all.length ? duration(range) + " elapsed" : "Waiting for dispatch"}</small></div>` +
+          rows
+            .map(({ s, spans }) => {
+              const total = spans.reduce((v, x) => v + Math.max(0, x.end - x.start), 0);
+              return `<div class="timing"><span>${logo(s.provider)}${esc(s.task_id)} · ${esc(s.role_name || s.role.replaceAll("_", " "))}</span>
+ <div class="lane">${spans.map(({ start: t, end }, i) => `<span title="Attempt ${i + 1} · ${new Date(t).toLocaleTimeString()} · ${duration(end - t)}" style="left:${(100 * (t - start)) / range}%;width:${(100 * (end - t)) / range}%"></span>`).join("")}</div>
+ <b>${spans.length ? duration(total) : "—"}</b></div>`;
+            })
+            .join("") +
+          `<small>Each bar includes execution and verification. Gaps include waits between attempts.${interrupted ? " Interrupted attempts without a known end time are omitted." : ""}</small>`;
+      }
+      setInterval(() => {
+        if (state.activeTab === "timeline" && state.activeRun?.steps.some((s) => moving.has(s.status)))
+          renderTimeline();
+      }, 1000);
+
+      function splitDiff(diff) {
+        const languages = {
+          py: "python",
+          ts: "typescript",
+          js: "javascript",
+          html: "markup",
+          css: "css",
+          json: "json",
+          yaml: "yaml",
+          yml: "yaml",
+          sh: "bash",
+          go: "go",
+          rs: "rust",
+          java: "java",
+          c: "c",
+          cpp: "cpp",
+        };
+        let grammar,
+          oldLine,
+          newLine,
+          hunk = false,
+          html = "",
+          removed = [],
+          added = [];
+        function code(text) {
+          if (!grammar || text.length > 1500) return esc(text);
+          try {
+            return Prism.highlight(text, Prism.languages[grammar], grammar);
+          } catch {
+            return esc(text);
+          }
+        }
+        function cell(line, text, tone = "") {
+          return `<div class="codeCell ${tone}"><span>${line}</span><code>${code(text)}</code></div>`;
+        }
+        function flush() {
+          for (let i = 0; i < Math.max(removed.length, added.length); i++) {
+            html += removed[i] ?? cell("", "");
+            html += added[i] ?? cell("", "");
+          }
+          removed = [];
+          added = [];
+        }
+        for (const line of diff.split("\n")) {
+          const match = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+          if (match) {
+            flush();
+            oldLine = Number(match[1]);
+            newLine = Number(match[2]);
+            hunk = true;
+          } else if (hunk && line.startsWith("-")) {
+            removed.push(cell(oldLine++, line.slice(1), "deleted"));
+            continue;
+          } else if (hunk && line.startsWith("+")) {
+            added.push(cell(newLine++, line.slice(1), "added"));
+            continue;
+          } else if (hunk && line.startsWith(" ")) {
+            flush();
+            html += cell(oldLine++, line.slice(1)) + cell(newLine++, line.slice(1));
+            continue;
+          } else if (!line.startsWith("\\")) hunk = false;
+          flush();
+          if (line.startsWith("diff --git ")) grammar = undefined;
+          if (!hunk && /^(---|\+\+\+) /.test(line) && !line.includes("/dev/null")) {
+            const ext = line.trim().split(".").pop();
+            grammar = Object.hasOwn(languages, ext) ? languages[ext] : undefined;
+          }
+          if (line) html += '<div class="diffMeta">' + esc(line) + "</div>";
+        }
+        flush();
+        return html;
+      }
+      let diffRequest = 0;
+      async function loadDiff(runId) {
+        const request = ++diffRequest;
+        const data = await api("/api/runs/" + runId + "/diff");
+        if (runId !== state.activeRunId || request !== diffRequest) return;
+        const box = $("tab-diff");
+        box.innerHTML = `<div class="diffStat">${esc(data.stat || "No changes yet.")}</div>`;
+        if (!data.diff) return;
+        if (data.diff.length > 750000) {
+          box.append(document.createTextNode(data.diff));
+          return;
+        }
+        box.innerHTML += `<div class="split"><b>Before</b><b>After</b>${splitDiff(data.diff)}</div>`;
+      }
       function renderYaml() {
         $("tab-yaml").textContent = state.yaml || "";
       }
@@ -1084,10 +1615,11 @@ ${s.verify_output}`
         document
           .querySelectorAll(".tab")
           .forEach((btn) => btn.classList.toggle("active", btn.dataset.tab === tab));
-        ["stream", "usage", "diff", "verify", "yaml"].forEach((t) => {
+        ["stream", "timeline", "usage", "diff", "verify", "yaml"].forEach((t) => {
           $("tab-" + t).style.display = t === tab ? "block" : "none";
         });
         if (tab === "stream") renderStream();
+        if (tab === "timeline") renderTimeline();
         if (tab === "diff" && state.activeRunId) loadDiff(state.activeRunId).catch(showError);
       }
 
@@ -1107,7 +1639,8 @@ ${s.verify_output}`
       };
       document.addEventListener("change", ({ target }) => {
         const { role, field, task } = target.dataset;
-        if (role) onRoleChange(role, field, target.value);
+        if (role && !["name", "description", "instructions"].includes(field))
+          onRoleChange(role, field, target.value);
         if (task) state.approvalOverrides[task] = target.value;
       });
       document.addEventListener("click", async ({ target }) => {
@@ -1128,6 +1661,7 @@ ${s.verify_output}`
           renderProviders();
         }
         if (target.id === "chkSimulate") {
+          showQuotaWarning();
           $("pauseOption").hidden = !target.checked;
           if (!target.checked) $("chkSimPause").checked = false;
         }

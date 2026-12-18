@@ -151,6 +151,10 @@ class ProvidersConfig(BaseModel):
 
 
 class RoleConfig(BaseModel):
+    name: str = Field(default="", max_length=64)
+    description: str = Field(default="", max_length=500)
+    instructions: str = Field(default="", max_length=8000)
+    enabled: bool = True
     provider: Literal["antigravity", "openai"]
     model: str
     effort: str
@@ -186,6 +190,12 @@ class RoleConfig(BaseModel):
         return self
 
 
+class Profile(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    planner: str
+    workers: list[str] = Field(min_length=1)
+
+
 class OrchestratorConfig(BaseModel):
     version: int = 1
     server: ServerConfig = Field(default_factory=ServerConfig)
@@ -193,13 +203,62 @@ class OrchestratorConfig(BaseModel):
     providers: ProvidersConfig = Field(default_factory=ProvidersConfig)
     roles: dict[str, RoleConfig]
 
+    profiles: dict[str, Profile] = Field(default_factory=dict)
+    default_profile: str = "default"
+
+    @model_validator(mode="before")
+    @classmethod
+    def legacy_profile(cls, data):
+        if (
+            isinstance(data, dict)
+            and "profiles" not in data
+            and isinstance(data.get("roles"), dict)
+            and "planner" in data["roles"]
+        ):
+            return {
+                **data,
+                "profiles": {
+                    "default": {
+                        "name": "Default",
+                        "planner": "planner",
+                        "workers": [key for key in data["roles"] if key != "planner"],
+                    }
+                },
+            }
+        return data
+
     @model_validator(mode="after")
-    def required_roles(self):
-        if set(self.roles) != {"planner", "boilerplate", "core_logic", "security_review"}:
-            raise ValueError("Expected planner, boilerplate, core_logic and security_review roles")
-        if self.roles["planner"].sandbox != "read-only":
-            raise ValueError("Planner must be read-only")
+    def validate_profiles(self):
+        for key in self.roles.keys() | self.profiles.keys():
+            if not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", key):
+                raise ValueError(f"Invalid role or profile ID: {key}")
+        if self.default_profile not in self.profiles:
+            raise ValueError("Choose an existing default profile")
+        for key, profile in self.profiles.items():
+            planner = self.roles.get(profile.planner)
+            if not planner or not planner.enabled or planner.sandbox != "read-only":
+                raise ValueError(f"{key} needs an enabled read-only planner")
+            if len(set(profile.workers)) != len(profile.workers) or profile.planner in profile.workers:
+                raise ValueError(f"{key} needs distinct planner and worker roles")
+            if set(profile.workers) - self.roles.keys():
+                raise ValueError(f"{key} references unknown workers")
+            if not any(self.roles[w].enabled for w in profile.workers):
+                raise ValueError(f"{key} needs at least one enabled worker")
         return self
+
+    def snapshot(self, key: str | None = None) -> dict:
+        key = self.default_profile if key is None else key
+        if key not in self.profiles:
+            raise ValueError("Unknown orchestration profile")
+        profile = self.profiles[key]
+        workers = [w for w in profile.workers if self.roles[w].enabled]
+        return {
+            "id": key,
+            "name": profile.name,
+            "planner": profile.planner,
+            "workers": workers,
+            "roles": {w: self.roles[w].model_dump() for w in [profile.planner, *workers]},
+        }
 
 
 def get_project_root() -> pathlib.Path:
@@ -210,8 +269,50 @@ def get_config_path() -> pathlib.Path:
     return get_project_root() / "orchestrator.yaml"
 
 
+def remember_models(catalog: dict[str, list[str]]) -> None:
+    """Keep discovered Antigravity pins available before the next live discovery."""
+    folder = get_project_root() / "data"
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / "agy-models.json"
+    models = _cached_models()
+    for model, efforts in catalog.items():
+        if model not in OPENAI_ALLOWED_MODELS:
+            models[model] = list(dict.fromkeys([*models.get(model, []), *efforts]))
+    with tempfile.NamedTemporaryFile(mode="w", dir=folder, delete=False) as tmp:
+        json.dump(models, tmp)
+    os.replace(tmp.name, target)
+
+
+def _cached_models() -> dict[str, list[str]]:
+    try:
+        catalog = json.loads((get_project_root() / "data" / "agy-models.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    restored = {}
+    if isinstance(catalog, dict):
+        for model, efforts in catalog.items():
+            if (
+                model not in OPENAI_ALLOWED_MODELS
+                and re.fullmatch(r"[a-z0-9][a-z0-9._-]+", model)
+                and isinstance(efforts, list)
+                and efforts
+                and all(e in EFFORT_ORDER for e in efforts)
+            ):
+                restored[model] = efforts
+    return restored
+
+
+def restore_models() -> list[str]:
+    cached = _cached_models()
+    for model, efforts in cached.items():
+        known = MODEL_EFFORT_CATALOG.get(model, [])
+        MODEL_EFFORT_CATALOG[model] = list(dict.fromkeys([*known, *efforts]))
+    return list(cached)
+
+
 def load_config(path: pathlib.Path | None = None) -> OrchestratorConfig:
     cfg_path = path or get_config_path()
+    restore_models()
     raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
     return OrchestratorConfig.model_validate(raw)
 

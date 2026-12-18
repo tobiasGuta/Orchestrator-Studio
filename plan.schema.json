@@ -26,8 +26,7 @@
             "type": "string"
           },
           "role": {
-            "type": "string",
-            "enum": ["boilerplate", "core_logic", "security_review"]
+            "type": "string"
           },
           "goal": {
             "type": "string"

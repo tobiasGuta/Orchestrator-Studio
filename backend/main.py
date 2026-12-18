@@ -20,6 +20,8 @@ from .config import (
     get_project_root,
     load_config,
     parse_agy_models_output,
+    remember_models,
+    restore_models,
     save_config,
 )
 from .db import StateDB
@@ -70,18 +72,20 @@ discovered_provider_models: dict[str, list[str]] = {
 
 
 async def discover_provider_models() -> dict[str, list[str]]:
-    agy_models = list(DEFAULT_ANTIGRAVITY_MODELS)
+    agy_models = restore_models() or list(DEFAULT_ANTIGRAVITY_MODELS)
     try:
         rc, out, _ = await capture([cfg.providers.antigravity.binary, "models"])
         if rc == 0 and out:
             parsed_models, parsed_efforts = parse_agy_models_output(
                 out.decode("utf-8", errors="replace")
             )
+            parsed_models = [slug for slug in parsed_models if slug not in OPENAI_ALLOWED_MODELS]
             if parsed_models:
                 agy_models = parsed_models
                 for m_slug, effs in parsed_efforts.items():
                     if m_slug not in OPENAI_ALLOWED_MODELS:
                         MODEL_EFFORT_CATALOG[m_slug] = effs
+                remember_models(parsed_efforts)
     except Exception:
         pass
     return {
@@ -107,7 +111,11 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Orchestrator Studio (Local Cross-Subscription)", lifespan=lifespan)
-app.mount("/assets", StaticFiles(directory=Path(__file__).resolve().parents[1] / "ui" / "assets"), name="assets")
+app.mount(
+    "/assets",
+    StaticFiles(directory=Path(__file__).resolve().parents[1] / "ui" / "assets"),
+    name="assets",
+)
 
 
 def allowed_headers(headers, *, websocket=False):
@@ -128,6 +136,7 @@ async def validate_loopback_host_and_origin(request: Request, call_next):
 
 
 class LaunchRunRequest(BaseModel):
+    profile: str | None = None
     repo_path: str = "."
     goal: str
     simulate: bool = False
@@ -258,8 +267,13 @@ async def list_runs():
 async def create_run(req: LaunchRunRequest):
     if not req.goal.strip():
         raise HTTPException(status_code=400, detail="Goal must not be empty.")
+    if req.profile is not None and req.profile not in cfg.profiles:
+        raise HTTPException(400, "Unknown profile. Refresh the saved profiles.")
     run = await engine.launch_run(
-        repo_path=str(Path(req.repo_path).expanduser()) if req.repo_path.startswith("~/") else req.repo_path,
+        profile=req.profile,
+        repo_path=str(Path(req.repo_path).expanduser())
+        if req.repo_path.startswith("~/")
+        else req.repo_path,
         goal=req.goal.strip(),
         simulate=req.simulate,
         require_approval=req.require_approval,
@@ -344,7 +358,10 @@ async def get_run_diff(run_id: str):
             "index 11a2b3c..88f9e01 100644\n"
             "--- a/src/core.py\n"
             "+++ b/src/core.py\n"
-            "@@ -12,6 +12,18 @@ class TokenBucket:\n"
+            "@@ -12,3 +12,13 @@\n"
+            " class TokenBucket:\n"
+            "-    def allow(self):\n"
+            "-        return True\n"
             "+    def __init__(self, rate: float, capacity: int):\n"
             "+        self._lock = threading.Lock()\n"
             "+        self.rate = rate\n"
@@ -359,7 +376,7 @@ async def get_run_diff(run_id: str):
             "+            return False\n"
         )
         return {
-            "stat": " src/config.py | 24 ++++++\n src/core.py   | 38 ++++++++++\n 2 files changed, 62 insertions(+)",
+            "stat": " src/core.py | 14 ++++++++++++--\n 1 file changed, 12 insertions(+), 2 deletions(-)",
             "diff": sample_diff,
         }
 

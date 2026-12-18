@@ -228,7 +228,9 @@ class CodexAdapter:
                 exit_code=rc,
             )
 
-        final_text = "\n\n".join(agent_messages).strip()
+        # Codex can emit progress messages before the final structured reply.
+        messages = agent_messages[-1:] if output_schema_path is not None else agent_messages
+        final_text = "\n\n".join(messages).strip()
         structured = None
         if output_schema_path is not None and final_text:
             try:

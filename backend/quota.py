@@ -74,7 +74,7 @@ class ProviderQuotaReport:
                     "pool_name": b.pool_name,
                     "bucket_id": b.bucket_id,
                     "window_type": b.window_type,
-                    "remaining_fraction": round(b.remaining_fraction, 4),
+                    "remaining_fraction": b.remaining_fraction,
                     "remaining_pct": round(b.remaining_fraction * 100.0, 1),
                     "disabled": b.disabled,
                     "reset_time": None if b.reset_time == EPOCH_SENTINEL else b.reset_time,
