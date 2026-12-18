@@ -1,0 +1,350 @@
+from __future__ import annotations
+
+import asyncio
+import contextlib
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import BaseModel
+
+import verify_env
+
+from .config import (
+    DEFAULT_ANTIGRAVITY_MODELS,
+    MODEL_EFFORT_CATALOG,
+    OPENAI_ALLOWED_MODELS,
+    OrchestratorConfig,
+    get_project_root,
+    load_config,
+    parse_agy_models_output,
+    save_config,
+)
+from .db import StateDB
+from .engine import OrchestratorEngine
+from .proc import capture
+from .quota import QuotaMonitor
+from .worktree import get_unified_diff, merge_worktree_to_main
+
+
+class WebSocketHub:
+    def __init__(self) -> None:
+        self._clients: set[WebSocket] = set()
+        self._lock = asyncio.Lock()
+
+    async def connect(self, ws: WebSocket) -> None:
+        await ws.accept()
+        async with self._lock:
+            self._clients.add(ws)
+
+    async def disconnect(self, ws: WebSocket) -> None:
+        async with self._lock:
+            self._clients.discard(ws)
+
+    async def broadcast(self, message: dict[str, Any]) -> None:
+        async with self._lock:
+            clients = list(self._clients)
+        stale: list[WebSocket] = []
+        for ws in clients:
+            try:
+                await ws.send_json(message)
+            except Exception:
+                stale.append(ws)
+        for ws in stale:
+            await self.disconnect(ws)
+
+
+cfg: OrchestratorConfig = load_config()
+db = StateDB(get_project_root() / "data" / "orchestrator.sqlite3")
+quota_monitor = QuotaMonitor(cfg)
+ws_hub = WebSocketHub()
+engine = OrchestratorEngine(cfg=cfg, db=db, quota=quota_monitor, broadcast=ws_hub.broadcast)
+startup_preflight: dict[str, Any] = {}
+boot_recovery: list[dict[str, Any]] = []
+discovered_provider_models: dict[str, list[str]] = {
+    "antigravity": list(DEFAULT_ANTIGRAVITY_MODELS),
+    "openai": list(OPENAI_ALLOWED_MODELS),
+}
+
+
+async def discover_provider_models() -> dict[str, list[str]]:
+    agy_models = list(DEFAULT_ANTIGRAVITY_MODELS)
+    try:
+        rc, out, _ = await capture([cfg.providers.antigravity.binary, "models"])
+        if rc == 0 and out:
+            parsed_models, parsed_efforts = parse_agy_models_output(
+                out.decode("utf-8", errors="replace")
+            )
+            if parsed_models:
+                agy_models = parsed_models
+                for m_slug, effs in parsed_efforts.items():
+                    if m_slug not in OPENAI_ALLOWED_MODELS:
+                        MODEL_EFFORT_CATALOG[m_slug] = effs
+    except Exception:
+        pass
+    return {
+        "antigravity": agy_models,
+        "openai": list(OPENAI_ALLOWED_MODELS),
+    }
+
+
+@contextlib.asynccontextmanager
+async def lifespan(_app: FastAPI):
+    global startup_preflight, boot_recovery, discovered_provider_models
+    startup_preflight, discovered_provider_models = await asyncio.gather(
+        verify_env.run_preflight_checks(probe_quota=False),
+        discover_provider_models(),
+    )
+    boot_recovery = await engine.recover_on_boot()
+    engine.start_background_loops()
+    try:
+        yield
+    finally:
+        await engine.shutdown()
+        db.close()
+
+
+app = FastAPI(title="Orchestrator Studio (Local Cross-Subscription)", lifespan=lifespan)
+
+
+def allowed_headers(headers, *, websocket=False):
+    hosts = headers.getlist("host")
+    origins = headers.getlist("origin")
+    if len(hosts) != 1 or hosts[0].lower() not in cfg.server.allowed_hosts:
+        return False
+    if not origins:
+        return not websocket
+    return len(origins) == 1 and origins[0].lower() in cfg.server.allowed_origins
+
+
+@app.middleware("http")
+async def validate_loopback_host_and_origin(request: Request, call_next):
+    if not allowed_headers(request.headers):
+        return JSONResponse(status_code=403, content={"detail": "Disallowed Host or Origin"})
+    return await call_next(request)
+
+
+class LaunchRunRequest(BaseModel):
+    repo_path: str = "."
+    goal: str
+    simulate: bool = False
+    require_approval: bool | None = None
+    simulate_quota_pause: bool = False
+
+
+class ApproveRunRequest(BaseModel):
+    effort_overrides: dict[str, str] = {}
+    approved_commands: list[str] = []
+
+
+@app.get("/", response_class=HTMLResponse)
+async def serve_ui():
+    ui_file = get_project_root() / "ui" / "index.html"
+    return HTMLResponse(ui_file.read_text(encoding="utf-8"))
+
+
+@app.get("/api/health")
+async def get_health():
+    return {
+        "status": "ok",
+        "preflight": startup_preflight,
+        "boot_recovery": boot_recovery,
+        "model_catalog": MODEL_EFFORT_CATALOG,
+        "provider_models": discovered_provider_models,
+    }
+
+
+@app.post("/api/health/recheck")
+async def recheck_health():
+    global startup_preflight, discovered_provider_models
+    startup_preflight, discovered_provider_models = await asyncio.gather(
+        verify_env.run_preflight_checks(probe_quota=False),
+        discover_provider_models(),
+    )
+    return {
+        "status": "ok",
+        "preflight": startup_preflight,
+        "model_catalog": MODEL_EFFORT_CATALOG,
+        "provider_models": discovered_provider_models,
+    }
+
+
+@app.get("/api/config")
+async def get_config():
+    yaml_text = (get_project_root() / "orchestrator.yaml").read_text(encoding="utf-8")
+    return {
+        "config": cfg.model_dump(mode="json"),
+        "yaml": yaml_text,
+        "model_catalog": MODEL_EFFORT_CATALOG,
+        "provider_models": discovered_provider_models,
+    }
+
+
+@app.put("/api/config")
+async def update_config(new_cfg: OrchestratorConfig):
+    global cfg
+    if (new_cfg.server, new_cfg.providers, new_cfg.version) != (cfg.server, cfg.providers, cfg.version):
+        raise HTTPException(403, "Server and provider settings are read-only")
+    yaml_text = save_config(new_cfg)
+    cfg = new_cfg
+    engine.reload_config(cfg)
+    await ws_hub.broadcast(
+        {"type": "config_updated", "config": cfg.model_dump(mode="json"), "yaml": yaml_text}
+    )
+    return {"config": cfg.model_dump(mode="json"), "yaml": yaml_text}
+
+
+@app.get("/api/quota")
+async def get_quota(force: bool = False):
+    quotas = await quota_monitor.get_all(force=force)
+    for prov, rep in quotas.items():
+        if rep.get("ok"):
+            for b in rep.get("buckets", []):
+                db.save_quota_snapshot(
+                    provider=prov,
+                    pool_name=b["pool_name"],
+                    bucket_id=b["bucket_id"],
+                    window_type=b["window_type"],
+                    remaining_fraction=b["remaining_fraction"],
+                    disabled=b["disabled"],
+                    reset_time=b.get("reset_time"),
+                    raw_json=b,
+                )
+    await ws_hub.broadcast({"type": "quota_update", "quotas": quotas})
+    return quotas
+
+
+@app.get("/api/runs")
+async def list_runs():
+    return {"runs": db.list_runs(limit=30)}
+
+
+@app.post("/api/runs")
+async def create_run(req: LaunchRunRequest):
+    if not req.goal.strip():
+        raise HTTPException(status_code=400, detail="Goal must not be empty.")
+    run = await engine.launch_run(
+        repo_path=req.repo_path,
+        goal=req.goal.strip(),
+        simulate=req.simulate,
+        require_approval=req.require_approval,
+        simulate_quota_pause=req.simulate_quota_pause,
+    )
+    return {"run": run}
+
+
+@app.get("/api/runs/{run_id}")
+async def get_run(run_id: str):
+    run = db.get_run(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Run not found")
+    events = db.list_events(run_id, limit=300)
+    return {"run": run, "events": events}
+
+
+@app.post("/api/runs/{run_id}/approve")
+async def approve_run(run_id: str, req: ApproveRunRequest):
+    try:
+        run = await engine.approve_run(
+            run_id, effort_overrides=req.effort_overrides, approved_commands=req.approved_commands
+        )
+        return {"run": run}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Run not found")
+
+
+@app.post("/api/runs/{run_id}/resume")
+async def resume_run(run_id: str):
+    try:
+        run = await engine.resume_run(run_id, force_probe=True)
+        return {"run": run}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Run not found")
+
+
+@app.post("/api/runs/{run_id}/cancel")
+async def cancel_run(run_id: str):
+    run = await engine.cancel_run(run_id)
+    return {"run": run}
+
+
+@app.get("/api/runs/{run_id}/diff")
+async def get_run_diff(run_id: str):
+    run = db.get_run(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Run not found")
+    if run["simulate"]:
+        sample_diff = (
+            "diff --git a/src/core.py b/src/core.py\n"
+            "index 11a2b3c..88f9e01 100644\n"
+            "--- a/src/core.py\n"
+            "+++ b/src/core.py\n"
+            "@@ -12,6 +12,18 @@ class TokenBucket:\n"
+            "+    def __init__(self, rate: float, capacity: int):\n"
+            "+        self._lock = threading.Lock()\n"
+            "+        self.rate = rate\n"
+            "+        self.capacity = capacity\n"
+            "+        self.tokens = float(capacity)\n"
+            "+    def allow(self) -> bool:\n"
+            "+        with self._lock:\n"
+            "+            self._refill()\n"
+            "+            if self.tokens >= 1.0:\n"
+            "+                self.tokens -= 1.0\n"
+            "+                return True\n"
+            "+            return False\n"
+        )
+        return {
+            "stat": " src/config.py | 24 ++++++\n src/core.py   | 38 ++++++++++\n 2 files changed, 62 insertions(+)",
+            "diff": sample_diff,
+        }
+
+    wt = run.get("worktree_path")
+    base = run.get("base_sha")
+    if not wt or not base:
+        return {"stat": "", "diff": ""}
+    stat, diff = await get_unified_diff(wt, base)
+    return {"stat": stat, "diff": diff}
+
+
+@app.post("/api/runs/{run_id}/merge")
+async def merge_run(run_id: str):
+    run = db.get_run(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Run not found")
+    if run["status"] != "SUCCEEDED":
+        raise HTTPException(status_code=400, detail="Only SUCCEEDED runs can be merged.")
+    if run["simulate"]:
+        await engine.emit(run_id, "run_merged", {"branch": run["branch_name"], "simulate": True})
+        return {"ok": True, "message": "Simulated merge completed."}
+    try:
+        ok, msg = await merge_worktree_to_main(
+            run["repo_path"], run["branch_name"], run["worktree_path"], run.get("wip_commit_sha")
+        )
+    except (OSError, RuntimeError, TypeError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if not ok:
+        raise HTTPException(status_code=409, detail=msg)
+    await engine.emit(run_id, "run_merged", {"branch": run["branch_name"]})
+    return {"ok": True, "message": msg}
+
+
+@app.websocket("/ws")
+async def websocket_endpoint(ws: WebSocket):
+    if not allowed_headers(ws.headers, websocket=True):
+        await ws.close(code=1008)
+        return
+    await ws_hub.connect(ws)
+    try:
+        await ws.send_json({"type": "hello", "runs": db.list_runs(limit=15)})
+        while True:
+            msg = await ws.receive_text()
+            if msg == "ping":
+                await ws.send_text("pong")
+    except WebSocketDisconnect:
+        await ws_hub.disconnect(ws)
+    except Exception:
+        await ws_hub.disconnect(ws)

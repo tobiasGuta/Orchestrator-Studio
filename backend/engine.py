@@ -1,0 +1,1031 @@
+from __future__ import annotations
+
+import asyncio
+import datetime
+import graphlib
+import hashlib
+import json
+import logging
+import uuid
+from collections.abc import Callable, Coroutine
+from typing import Any
+
+import jsonschema
+
+from .adapters.antigravity import AntigravityAdapter
+from .adapters.base import TokenUsage, WorkerOutcome
+from .adapters.codex import CodexAdapter
+from .config import EFFORT_ORDER, OrchestratorConfig, RoleConfig, get_project_root
+from .db import StateDB, utc_now_iso
+from .proc import capture, kill_orphan_pgid
+from .quota import QuotaMonitor
+from .worktree import (
+    checkpoint_wip,
+    create_peer_worktree,
+    list_deleted_test_files,
+    reconcile_worktree,
+)
+
+VERIFY_COMMANDS = {
+    "pytest": ["pytest"],
+    "pytest -q": ["pytest", "-q"],
+    "python3 -m pytest": ["python3", "-m", "pytest"],
+    "npm test": ["npm", "test"],
+    "cargo test": ["cargo", "test"],
+}
+
+
+def validate_plan(plan, roles):
+    schema = json.loads((get_project_root() / "plan.schema.json").read_text())
+    jsonschema.validate(plan, schema)
+    graph = {}
+    for t in plan["tasks"]:
+        if t["id"] in graph or t["role"] not in roles:
+            raise ValueError("Duplicate task ID or unknown role")
+        if t["verify_cmd"] is not None and t["verify_cmd"] not in VERIFY_COMMANDS:
+            raise ValueError("Unsupported verification command")
+        graph[t["id"]] = set(t["depends_on"])
+    if any(deps - graph.keys() for deps in graph.values()):
+        raise ValueError("Unknown dependency")
+    graphlib.TopologicalSorter(graph).prepare()
+
+
+BroadcastFn = Callable[[dict[str, Any]], Coroutine[Any, Any, None]]
+
+
+def _iso_after(seconds: int) -> str:
+    dt = datetime.datetime.now(datetime.UTC) + datetime.timedelta(seconds=seconds)
+    return dt.isoformat().replace("+00:00", "Z")
+
+
+def _add_buffer_iso(reset_iso: str | None, fallback_sec: int, buffer_sec: int) -> str:
+    if reset_iso:
+        try:
+            dt = datetime.datetime.fromisoformat(reset_iso.replace("Z", "+00:00"))
+            dt = dt + datetime.timedelta(seconds=buffer_sec)
+            return dt.isoformat().replace("+00:00", "Z")
+        except ValueError:
+            pass
+    return _iso_after(fallback_sec + buffer_sec)
+
+
+class OrchestratorEngine:
+    def __init__(
+        self,
+        cfg: OrchestratorConfig,
+        db: StateDB,
+        quota: QuotaMonitor,
+        broadcast: BroadcastFn,
+    ):
+        self.cfg = cfg
+        self.db = db
+        self.quota = quota
+        self.broadcast = broadcast
+        log_dir = get_project_root() / "data" / "worker_logs"
+        self.agy = AntigravityAdapter(cfg, log_dir=log_dir)
+        self.codex = CodexAdapter(cfg)
+        self._run_tasks: dict[str, asyncio.Task[None]] = {}
+        self._wake_task: asyncio.Task[None] | None = None
+        self._cancelled_runs: set[str] = set()
+
+    def reload_config(self, cfg: OrchestratorConfig) -> None:
+        self.cfg = cfg
+        self.quota.cfg = cfg
+        self.agy.cfg = cfg
+        self.codex.cfg = cfg
+
+    async def emit(
+        self,
+        run_id: str,
+        kind: str,
+        payload: dict[str, Any],
+        step_id: str | None = None,
+    ) -> None:
+        ev = self.db.record_event(run_id=run_id, kind=kind, payload=payload, step_id=step_id)
+        await self.broadcast({"type": "event", "event": ev})
+
+    async def broadcast_run_state(self, run_id: str) -> None:
+        run = self.db.get_run(run_id)
+        if run:
+            await self.broadcast({"type": "run_state", "run": run})
+
+    async def recover_on_boot(self) -> list[dict[str, Any]]:
+        summary: list[dict[str, Any]] = []
+        for item in self.db.list_runs(limit=-1):
+            if item["status"] not in {"RUNNING", "PLANNING", "QUEUED"}:
+                continue
+            rid = item["id"]
+            run = self.db.get_run(rid)
+            wt = run["worktree_path"]
+            try:
+                expected = run["wip_commit_sha"]
+                for sess in run["sessions"]:
+                    binary = getattr(self.cfg.providers, sess["engine"]).binary
+                    kill_orphan_pgid(sess["pgid"], binary, wt)
+                    expected = expected or sess["wip_commit_sha"]
+                msg = "Ready to resume"
+                if wt and not run["simulate"]:
+                    ok, msg = await reconcile_worktree(wt, expected)
+                    if not ok:
+                        raise RuntimeError(msg)
+                for step in run["steps"]:
+                    if step["status"] == "RUNNING":
+                        self.db.transition_step(step["id"], "CRASH_RECOVERY")
+                    if step["status"] in {
+                        "RUNNING",
+                        "OVERLOAD_BACKOFF",
+                        "VERIFICATION_GATE",
+                        "CRASH_RECOVERY",
+                    }:
+                        self.db.transition_step(step["id"], "PREFLIGHT")
+                states = {s["status"] for s in run["steps"]}
+                status = "AWAITING_APPROVAL" if "AWAITING_APPROVAL" in states else "RECOVERED"
+                self.db.update_run(rid, status=status)
+                summary.append(dict(run_id=rid, reconciled=True, detail=msg))
+            except Exception as exc:
+                self.db.update_run(rid, status="FAILED", error=str(exc))
+                summary.append(dict(run_id=rid, reconciled=False, detail=str(exc)))
+        return summary
+
+    def start_background_loops(self) -> None:
+        if self._wake_task is None or self._wake_task.done():
+            self._wake_task = asyncio.create_task(self._quota_wake_loop())
+
+    async def shutdown(self) -> None:
+        if self._wake_task and not self._wake_task.done():
+            self._wake_task.cancel()
+        for t in list(self._run_tasks.values()):
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(
+            *self._run_tasks.values(),
+            *([self._wake_task] if self._wake_task else []),
+            return_exceptions=True,
+        )
+        await self.agy.close_all()
+
+    def _schedule(self, rid, planning=False, simulate_quota_pause=False):
+        async def dispatch():
+            try:
+                if planning:
+                    await self._run_planning_and_dispatch(rid, simulate_quota_pause)
+                else:
+                    await self._execute_dag(rid, simulate_quota_pause)
+            except Exception as exc:
+                for step in self.db.list_steps(rid):
+                    if step["status"] not in {"FAILED", "SUCCEEDED"}:
+                        self.db.transition_step(step["id"], "FAILED", pause_reason=str(exc))
+                self.db.update_run(rid, status="FAILED", error=str(exc))
+                await self.emit(rid, "run_error", {"error": str(exc)})
+                await self.broadcast_run_state(rid)
+            finally:
+                if self._run_tasks.get(rid) is asyncio.current_task():
+                    try:
+                        await self.agy.close_run_workers(rid)
+                    finally:
+                        self._run_tasks.pop(rid, None)
+
+        self._run_tasks[rid] = asyncio.create_task(dispatch())
+
+    async def _quota_wake_loop(self) -> None:
+        while True:
+            try:
+                await asyncio.sleep(15)
+                if self.cfg.policy.on_quota_exhausted != "wait_and_resume":
+                    continue
+                paused = self.db.list_steps_by_status(["PAUSED_QUOTA"])
+                now_iso = utc_now_iso()
+                runs_to_wake: set[str] = set()
+                for step in paused:
+                    wake_at = step.get("wake_at")
+                    if wake_at and wake_at <= now_iso:
+                        runs_to_wake.add(step["run_id"])
+                for rid in runs_to_wake:
+                    await self.resume_run(rid, force_probe=True)
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                logging.exception("Quota wake loop failed")
+                await asyncio.sleep(5)
+
+    async def launch_run(
+        self,
+        repo_path: str,
+        goal: str,
+        simulate: bool = False,
+        require_approval: bool | None = None,
+        simulate_quota_pause: bool = False,
+    ) -> dict[str, Any]:
+        run_id = f"run-{uuid.uuid4().hex[:8]}"
+        req_app = self.cfg.policy.require_plan_approval if require_approval is None else require_approval
+        run = self.db.create_run(
+            run_id=run_id,
+            repo_path=repo_path,
+            goal=goal,
+            simulate=simulate,
+            require_approval=req_app,
+        )
+        self._schedule(run_id, True, simulate_quota_pause)
+        await self.broadcast_run_state(run_id)
+        return run
+
+    async def approve_run(
+        self,
+        run_id: str,
+        effort_overrides: dict[str, str] | None = None,
+        approved_commands: list[str] | None = None,
+    ) -> dict[str, Any]:
+        run = self.db.get_run(run_id)
+        if not run:
+            raise KeyError(f"Run {run_id} not found")
+        if run["status"] != "AWAITING_APPROVAL" or run_id in self._cancelled_runs:
+            raise ValueError("Run is not awaiting approval")
+        overrides = effort_overrides or {}
+        pending = [s for s in run["steps"] if s["status"] == "AWAITING_APPROVAL"]
+        commands = [s["verify_cmd"] for s in pending if s["verify_cmd"]]
+        if not run["simulate"] and (
+            commands != (approved_commands or []) or any(c not in VERIFY_COMMANDS for c in commands)
+        ):
+            raise ValueError("Explicit approval required for each host verification command")
+        if overrides.keys() - {k for s in pending for k in (s["task_id"], s["id"])}:
+            raise ValueError("Unknown effort override")
+        with self.db.tx():
+            for step in pending:
+                keys = [k for k in (step["task_id"], step["id"]) if k in overrides]
+                if len(keys) > 1:
+                    raise ValueError("Duplicate override")
+                effort = overrides[keys[0]] if keys else step["effort"]
+                RoleConfig(provider=step["provider"], model=step["model"], effort=effort)
+                self.db.transition_step(step["id"], "QUEUED", effort=effort, base_effort=effort)
+            self.db.update_run(run_id, status="RUNNING")
+            event = self.db.record_event(
+                run_id,
+                "plan_approved",
+                {
+                    "effort_overrides": overrides,
+                    "commands": {s["id"]: s["verify_cmd"] for s in pending if s["verify_cmd"]},
+                },
+            )
+        self._schedule(run_id)
+        await self.broadcast({"type": "event", "event": event})
+        await self.broadcast_run_state(run_id)
+
+        return self.db.get_run(run_id)  # type: ignore[return-value]
+
+    async def resume_run(self, run_id: str, force_probe: bool = True) -> dict[str, Any]:
+        run = self.db.get_run(run_id)
+        if not run:
+            raise KeyError(f"Run {run_id} not found")
+        if (
+            run["status"] not in {"PAUSED_QUOTA", "RECOVERED"}
+            or run_id in self._run_tasks
+            or run_id in self._cancelled_runs
+        ):
+            return run
+        resumed = []
+        for step in run["steps"]:
+            if step["status"] != "PAUSED_QUOTA":
+                continue
+            if not run["simulate"]:
+                report = await self.quota.get_quota(step["provider"], force=True)
+                if (
+                    run_id in self._cancelled_runs
+                    or run_id in self._run_tasks
+                    or self.db.get_run(run_id)["status"] != run["status"]
+                ):
+                    return self.db.get_run(run_id)
+                headroom, reset, bucket = report.effective_headroom_for_model(step["model"])
+                if not report.ok or headroom <= 0:
+                    wake = _add_buffer_iso(reset, 300, self.cfg.policy.quota_resume_buffer_sec)
+                    self.db.update_step_fields(
+                        step["id"],
+                        wake_at=wake,
+                        pause_reason=report.error
+                        or f"No confirmed headroom for {bucket or step['model']}",
+                    )
+                    continue
+            resumed.append(step)
+        if resumed or run["status"] == "RECOVERED":
+            with self.db.tx():
+                for step in resumed:
+                    self.db.transition_step(step["id"], "PREFLIGHT", wake_at=None, pause_reason=None)
+                self.db.update_run(run_id, status="RUNNING")
+            planning = not run["steps"] or any(
+                s["role"] == "planner" and s["status"] != "SUCCEEDED" for s in run["steps"]
+            )
+            self._schedule(run_id, planning)
+            await self.emit(run_id, "run_resumed", {"resumed_steps": [s["task_id"] for s in resumed]})
+        await self.broadcast_run_state(run_id)
+        return self.db.get_run(run_id)
+
+    async def cancel_run(self, run_id: str) -> dict[str, Any]:
+        existing = self.db.get_run(run_id)
+        if not existing or existing["status"] in {"SUCCEEDED", "FAILED"}:
+            return existing or {}
+        self._cancelled_runs.add(run_id)
+        t = self._run_tasks.get(run_id)
+        if t and not t.done():
+            t.cancel()
+            await asyncio.gather(t, return_exceptions=True)
+        self._run_tasks.pop(run_id, None)
+        await self.agy.close_run_workers(run_id)
+        await self.codex.cancel_run(run_id)
+        run = self.db.get_run(run_id)
+        if run:
+            for s in run["steps"]:
+                if s["status"] not in ("SUCCEEDED", "FAILED"):
+                    self.db.transition_step(s["id"], "FAILED", pause_reason="Cancelled by operator")
+            self.db.update_run(run_id, status="FAILED", error="Cancelled by operator")
+            await self.emit(run_id, "run_cancelled", {})
+            await self.broadcast_run_state(run_id)
+        return self.db.get_run(run_id) or {}
+
+    async def _run_planning_and_dispatch(
+        self,
+        run_id: str,
+        simulate_quota_pause: bool = False,
+    ) -> None:
+        run = self.db.get_run(run_id)
+        if not run:
+            return
+        self.db.update_run(run_id, status="PLANNING")
+        await self.broadcast_run_state(run_id)
+        if run["simulate"]:
+            await self._plan_simulated(run_id, run["goal"], run["require_approval"])
+        else:
+            if not run["worktree_path"]:
+                wt = await create_peer_worktree(run["repo_path"], run_id)
+                self.db.update_run(
+                    run_id,
+                    repo_path=wt.repo_root,
+                    worktree_path=wt.worktree_path,
+                    branch_name=wt.branch_name,
+                    base_sha=wt.base_sha,
+                )
+                await self.emit(run_id, "worktree_ready", vars(wt))
+            if not run["steps"]:
+                self._insert_plan_steps(
+                    run_id, [dict(id="plan", title="Plan", role="planner", goal=run["goal"])], False
+                )
+            run = self.db.get_run(run_id)
+            planner = next(s for s in run["steps"] if s["role"] == "planner")
+            if planner["status"] != "PAUSED_QUOTA":
+                await self._execute_single_step(run, planner)
+            planner = self.db.get_step(planner["id"])
+            if planner["status"] != "SUCCEEDED":
+                self.db.update_run(run_id, status=planner["status"], error=planner["pause_reason"])
+                await self.broadcast_run_state(run_id)
+                return
+        if self.db.get_run(run_id)["require_approval"]:
+            self.db.update_run(run_id, status="AWAITING_APPROVAL", error=None)
+            await self.broadcast_run_state(run_id)
+            return
+        self.db.update_run(run_id, status="RUNNING", error=None)
+        await self._execute_dag(run_id, simulate_quota_pause)
+
+    async def _plan_simulated(self, run_id: str, goal: str, require_approval: bool) -> None:
+        self.db.update_run(
+            run_id,
+            worktree_path=f"../.orch-worktrees/sim-{run_id}",
+            branch_name=f"orch/{run_id}",
+            base_sha="a1b2c3d4e5f60718",
+        )
+        await self.emit(
+            run_id,
+            "worktree_ready",
+            {
+                "worktree_path": f"../.orch-worktrees/sim-{run_id}",
+                "branch_name": f"orch/{run_id}",
+                "base_sha": "a1b2c3d4e5f60718",
+                "simulated": True,
+            },
+        )
+        planner = self.cfg.roles["planner"]
+        await self.emit(
+            run_id,
+            "worker_init",
+            {
+                "engine": planner.provider,
+                "model": planner.model,
+                "effort": planner.effort,
+                "conversation_id": f"sim-plan-{run_id}",
+            },
+        )
+        await asyncio.sleep(0.5)
+        tasks = [
+            {
+                "id": "t1",
+                "title": "Scaffold configuration schema & test stubs",
+                "role": "boilerplate",
+                "goal": f"Create typed configuration and test fixtures for: {goal}",
+                "target_files": ["src/config.py", "tests/test_config.py"],
+                "verify_cmd": "pytest -q tests/test_config.py",
+                "depends_on": [],
+            },
+            {
+                "id": "t2",
+                "title": "Implement core thread-safe logic",
+                "role": "core_logic",
+                "goal": f"Implement production logic with concurrency safety for: {goal}",
+                "target_files": ["src/core.py", "tests/test_core.py"],
+                "verify_cmd": "pytest -q tests/test_core.py",
+                "depends_on": ["t1"],
+            },
+            {
+                "id": "t3",
+                "title": "Read-only security & diff audit",
+                "role": "security_review",
+                "goal": "Audit git diff for race conditions, header spoofing, and auth edge cases",
+                "target_files": [],
+                "verify_cmd": None,
+                "depends_on": ["t2"],
+            },
+        ]
+        summary = f"3-stage strict-pinned plan for: {goal}"
+        self.db.update_run(run_id, plan_summary=summary)
+        self._insert_plan_steps(run_id, tasks, require_approval)
+        await self.emit(run_id, "plan_generated", {"summary": summary, "tasks": tasks})
+
+    def _insert_plan_steps(
+        self,
+        run_id: str,
+        tasks: list[dict[str, Any]],
+        require_approval: bool,
+    ) -> None:
+        initial_status = "AWAITING_APPROVAL" if require_approval else "QUEUED"
+        for t in tasks:
+            role_name = t["role"]
+            rcfg = self.cfg.roles[role_name]
+            self.db.create_step(
+                {
+                    "id": f"{run_id}:{t['id']}",
+                    "run_id": run_id,
+                    "task_id": t["id"],
+                    "title": t["title"],
+                    "role": role_name,
+                    "provider": rcfg.provider,
+                    "model": rcfg.model,
+                    "effort": rcfg.effort,
+                    "base_effort": rcfg.effort,
+                    "sandbox": rcfg.sandbox,
+                    "escalate_to": list(rcfg.escalate_to),
+                    "goal": t["goal"],
+                    "target_files": t.get("target_files") or [],
+                    "verify_cmd": t.get("verify_cmd"),
+                    "depends_on": t.get("depends_on") or [],
+                    "status": initial_status,
+                }
+            )
+
+    async def _execute_dag(self, run_id: str, simulate_quota_pause: bool = False) -> None:
+        sim_pause_triggered = False
+
+        while True:
+            if run_id in self._cancelled_runs:
+                return
+            run = self.db.get_run(run_id)
+            if not run:
+                return
+            steps = run["steps"]
+            by_task_id = {s["task_id"]: s for s in steps}
+            paused_providers = {s["provider"] for s in steps if s["status"] == "PAUSED_QUOTA"}
+
+            ready: list[dict[str, Any]] = []
+            for s in steps:
+                if s["status"] not in ("QUEUED", "PREFLIGHT"):
+                    continue
+                if s["provider"] in paused_providers:
+                    continue
+                deps = s.get("depends_on") or []
+                if all(by_task_id.get(d, {}).get("status") == "SUCCEEDED" for d in deps):
+                    ready.append(s)
+
+            if not ready:
+                statuses = {s["status"] for s in steps}
+                if "PAUSED_QUOTA" in statuses:
+                    self.db.update_run(run_id, status="PAUSED_QUOTA")
+                elif "FAILED" in statuses:
+                    self.db.update_run(run_id, status="FAILED")
+                elif statuses and statuses <= {"SUCCEEDED"}:
+                    self.db.update_run(run_id, status="SUCCEEDED")
+                else:
+                    raise ValueError("No runnable tasks in unfinished plan")
+                await self.broadcast_run_state(run_id)
+                return
+
+            # Concurrent readers may share a snapshot. Writes and Git checkpoints are exclusive.
+            readers = {}
+            for step in ready:
+                if step["sandbox"] == "read-only" and not step["verify_cmd"]:
+                    readers.setdefault(step["provider"], step)
+            if len(readers) > 1:
+                async with asyncio.TaskGroup() as group:
+                    for step in readers.values():
+                        group.create_task(self._execute_single_step(run, step))
+                continue
+            step = ready[0]
+            if run_id in self._cancelled_runs:
+                return
+            do_sim_pause = (
+                run["simulate"]
+                and simulate_quota_pause
+                and not sim_pause_triggered
+                and step["task_id"] == "t2"
+            )
+            if do_sim_pause:
+                sim_pause_triggered = True
+            await self._execute_single_step(run, step, trigger_sim_pause=do_sim_pause)
+
+    async def _execute_single_step(
+        self,
+        run: dict[str, Any],
+        step: dict[str, Any],
+        trigger_sim_pause: bool = False,
+    ) -> None:
+        run_id = run["id"]
+        step_id = step["id"]
+
+        if step["status"] == "QUEUED":
+            step = self.db.transition_step(step_id, "PREFLIGHT")
+            await self.broadcast_run_state(run_id)
+
+        while True:
+            step = self.db.get_step(step_id)
+            if step["status"] != "PREFLIGHT":
+                step = self.db.transition_step(step_id, "PREFLIGHT")
+            if not run["simulate"]:
+                if step["verify_cmd"] and not self.db.command_approved(
+                    run_id, step_id, step["verify_cmd"]
+                ):
+                    raise ValueError("Missing command approval. Replan this run before execution.")
+                report = await self.quota.get_quota(step["provider"], force=True)
+                headroom, reset, bucket = report.effective_headroom_for_model(step["model"])
+                if not report.ok or headroom <= 0:
+                    sha = await checkpoint_wip(
+                        run["worktree_path"], "chore(orch): quota preflight checkpoint"
+                    )
+                    self.db.update_run(run_id, wip_commit_sha=sha)
+                    wake = _add_buffer_iso(reset, 300, self.cfg.policy.quota_resume_buffer_sec)
+                    self.db.transition_step(
+                        step_id,
+                        "PAUSED_QUOTA",
+                        wake_at=wake,
+                        pause_reason=report.error
+                        or f"No confirmed headroom for {bucket or step['model']}",
+                    )
+                    await self.emit(
+                        run_id,
+                        "paused_quota",
+                        dict(bucket=bucket, wake_at=wake, wip_commit_sha=sha),
+                        step_id,
+                    )
+                    return
+            attempt = int(step["attempt"]) + 1
+            step = self.db.transition_step(step_id, "RUNNING")
+            await self.broadcast_run_state(run_id)
+
+            sess = self.db.get_worker_session(run_id, step_id)
+            resume_sid = sess["external_session_id"] if sess else None
+            prompt = self._build_step_prompt(run, step, resume_sid)
+
+            await self.emit(
+                run_id,
+                "step_dispatched",
+                {
+                    "task_id": step["task_id"],
+                    "provider": step["provider"],
+                    "model": step["model"],
+                    "effort": step["effort"],
+                    "sandbox": step["sandbox"],
+                    "attempt": attempt,
+                    "resumed_session": resume_sid,
+                },
+                step_id=step_id,
+            )
+
+            if run["simulate"]:
+                outcome = await self._run_simulated_worker(run, step, attempt, trigger_sim_pause)
+                trigger_sim_pause = False
+            else:
+                outcome = await self._run_live_worker(run, step, prompt, resume_sid)
+
+            usage = TokenUsage(
+                **{k: step["token_usage"].get(k, 0) + v for k, v in vars(outcome.usage).items()}
+            )
+            self.db.update_step_fields(step_id, token_usage=usage.to_dict())
+
+            if outcome.status == "SUCCESS":
+                self.db.transition_step(step_id, "VERIFICATION_GATE", output_text=outcome.response_text)
+                if step["role"] == "planner":
+                    plan = outcome.structured_output
+                    validate_plan(plan, self.cfg.roles)
+                    approval = run["require_approval"] or any(t["verify_cmd"] for t in plan["tasks"])
+                    with self.db.tx():
+                        self.db.update_run(
+                            run_id, plan_summary=plan["summary"], require_approval=int(approval)
+                        )
+                        self._insert_plan_steps(run_id, plan["tasks"], approval)
+                        self.db.transition_step(step_id, "SUCCEEDED", attempt=attempt, pause_reason=None)
+                    await self.emit(run_id, "plan_generated", plan)
+                    return
+                await self.broadcast_run_state(run_id)
+
+                v_ok, v_out = await self._run_verification_gate(run, step, attempt)
+                self.db.update_step_fields(step_id, verify_output=v_out)
+                await self.emit(
+                    run_id,
+                    "verification_result",
+                    {"passed": v_ok, "verify_cmd": step.get("verify_cmd"), "output": v_out[:2000]},
+                    step_id=step_id,
+                )
+
+                if v_ok and not run["simulate"] and step["provider"] == "antigravity":
+                    outcome = await self.agy.finish_step(run_id, step_id, outcome)
+                    if outcome.status != "SUCCESS":
+                        self.db.transition_step(step_id, "RUNNING")
+                if outcome.status == "SUCCESS":
+                    self.db.update_step_fields(step_id, attempt=attempt)
+
+            if outcome.status == "QUOTA_EXHAUSTED":
+                wip_sha = run.get("wip_commit_sha")
+                if not run["simulate"] and run.get("worktree_path"):
+                    wip_sha = await checkpoint_wip(
+                        run["worktree_path"],
+                        f"chore(orch): WIP checkpoint on quota pause ({step['task_id']})",
+                    )
+                    self.db.update_run(run_id, wip_commit_sha=wip_sha)
+                    if self.db.get_worker_session(run_id, step_id):
+                        self.db.upsert_worker_session(
+                            run_id=run_id,
+                            step_id=step_id,
+                            engine=step["provider"],
+                            model=step["model"],
+                            effort=step["effort"],
+                            worktree_path=run["worktree_path"],
+                            status="PAUSED_QUOTA",
+                            external_session_id=outcome.external_session_id or resume_sid,
+                            wip_commit_sha=wip_sha,
+                        )
+
+                reset_iso: str | None = None
+                if not run["simulate"]:
+                    fresh = await self.quota.get_quota(step["provider"], force=True)
+                    if fresh.ok:
+                        _, reset_iso, _ = fresh.effective_headroom_for_model(step["model"])
+                wake_at = _add_buffer_iso(
+                    reset_iso,
+                    outcome.reset_after_seconds or 3600,
+                    self.cfg.policy.quota_resume_buffer_sec,
+                )
+                self.db.transition_step(
+                    step_id,
+                    "PAUSED_QUOTA",
+                    wake_at=wake_at,
+                    pause_reason=outcome.error_message or "Quota limit reached",
+                )
+                await self.emit(
+                    run_id,
+                    "paused_quota",
+                    {
+                        "provider": step["provider"],
+                        "model": step["model"],
+                        "effort": step["effort"],
+                        "wip_commit_sha": wip_sha,
+                        "wake_at": wake_at,
+                        "reason": outcome.error_message,
+                    },
+                    step_id=step_id,
+                )
+                await self.broadcast_run_state(run_id)
+                return
+
+            if outcome.status == "OVERLOAD":
+                ov = int(step["overload_retries"]) + 1
+                if ov > self.cfg.policy.max_overload_retries:
+                    self.db.transition_step(
+                        step_id,
+                        "FAILED",
+                        pause_reason=f"Exceeded max overload retries ({ov}): {outcome.error_message}",
+                    )
+                    await self.broadcast_run_state(run_id)
+                    return
+                delay = min(60, 5 * (2 ** (ov - 1)))
+                self.db.transition_step(
+                    step_id,
+                    "OVERLOAD_BACKOFF",
+                    overload_retries=ov,
+                    pause_reason=f"Transient overload ({outcome.error_message}); retrying in {delay}s",
+                )
+                await self.emit(
+                    run_id,
+                    "overload_backoff",
+                    {"retry": ov, "delay_sec": delay, "error": outcome.error_message},
+                    step_id=step_id,
+                )
+                await self.broadcast_run_state(run_id)
+                await asyncio.sleep(delay)
+                continue
+
+            if outcome.status != "SUCCESS":
+                self.db.transition_step(
+                    step_id,
+                    "FAILED",
+                    output_text=outcome.response_text,
+                    pause_reason=outcome.error_message or f"Worker failed ({outcome.status})",
+                )
+                await self.emit(
+                    run_id,
+                    "step_failed",
+                    {"error": outcome.error_message, "denied_actions": outcome.denied_actions},
+                    step_id=step_id,
+                )
+                await self.broadcast_run_state(run_id)
+                return
+
+            if v_ok:
+                if not run["simulate"] and run.get("worktree_path"):
+                    sha = await checkpoint_wip(
+                        run["worktree_path"],
+                        f"feat(orch): verified {step['task_id']} - {step['title']}",
+                    )
+                    self.db.update_run(run_id, wip_commit_sha=sha)
+                self.db.transition_step(step_id, "SUCCEEDED", pause_reason=None)
+                await self.broadcast_run_state(run_id)
+                return
+
+            err_hash = hashlib.sha256(v_out.strip().encode("utf-8")).hexdigest()[:16]
+            same_cnt = (
+                int(step["consecutive_same_error"]) + 1 if step.get("last_error_hash") == err_hash else 1
+            )
+            self.db.update_step_fields(
+                step_id, last_error_hash=err_hash, consecutive_same_error=same_cnt
+            )
+
+            if same_cnt >= self.cfg.policy.max_consecutive_same_error:
+                self.db.transition_step(
+                    step_id,
+                    "FAILED",
+                    pause_reason=f"Loop guard tripped: identical verification failure repeated {same_cnt}x",
+                )
+                await self.broadcast_run_state(run_id)
+                return
+
+            if attempt > self.cfg.policy.max_retries_per_task:
+                self.db.transition_step(
+                    step_id,
+                    "FAILED",
+                    pause_reason=f"Verification failed after {attempt} attempts",
+                )
+                await self.broadcast_run_state(run_id)
+                return
+
+            ladder: list[str] = step.get("escalate_to") or []
+            next_effort = step["effort"]
+            for level in ladder:
+                if EFFORT_ORDER.index(level) > EFFORT_ORDER.index(step["effort"]):
+                    next_effort = level
+                    break
+
+            self.db.update_step_fields(step_id, effort=next_effort)
+            await self.emit(
+                run_id,
+                "effort_escalated",
+                {
+                    "task_id": step["task_id"],
+                    "provider": step["provider"],
+                    "model": step["model"],
+                    "from_effort": step["effort"],
+                    "to_effort": next_effort,
+                    "next_attempt": attempt + 1,
+                },
+                step_id=step_id,
+            )
+            await self.broadcast_run_state(run_id)
+
+    def _build_step_prompt(
+        self,
+        run: dict[str, Any],
+        step: dict[str, Any],
+        resume_sid: str | None,
+    ) -> str:
+        if resume_sid and step.get("verify_output") and int(step["attempt"]) >= 1:
+            return (
+                f"Verification command `{step.get('verify_cmd')}` failed on the previous attempt.\n\n"
+                f"Exact verification output:\n```\n{step['verify_output'][-3000:]}\n```\n\n"
+                f"Fix the root cause without weakening or deleting existing tests, then summarize your fix."
+            )
+        if resume_sid and run.get("wip_commit_sha"):
+            return (
+                f"Execution paused due to quota limit and has now resumed. "
+                f"Your worktree is preserved at WIP commit {run['wip_commit_sha']}. "
+                f"Inspect `git status` and `git diff`, then continue task '{step['title']}' "
+                f"without redoing already-completed edits.\n\nGoal: {step['goal']}"
+            )
+        files_hint = (
+            "\nScoped target files: " + ", ".join(step["target_files"])
+            if step.get("target_files")
+            else ""
+        )
+        return (
+            f"Task {step['task_id']}: {step['title']}\n"
+            f"Role: {step['role']} (sandbox={step['sandbox']})\n"
+            f"Goal: {step['goal']}{files_hint}\n"
+            f"Verification command to satisfy: {step.get('verify_cmd') or 'none (read-only review)'}"
+        )
+
+    async def _run_live_worker(
+        self,
+        run: dict[str, Any],
+        step: dict[str, Any],
+        prompt: str,
+        resume_sid: str | None,
+    ) -> WorkerOutcome:
+        run_id = run["id"]
+        step_id = step["id"]
+        wt = run["worktree_path"]
+
+        async def _on_ev(kind: str, payload: dict[str, Any]) -> None:
+            await self.emit(run_id, kind, payload, step_id=step_id)
+
+        async def _on_sid(sid: str, pid: int | None, pgid: int | None) -> None:
+            self.db.upsert_worker_session(
+                run_id=run_id,
+                step_id=step_id,
+                engine=step["provider"],
+                model=step["model"],
+                effort=step["effort"],
+                worktree_path=wt,
+                status="RUNNING",
+                external_session_id=sid,
+                base_sha=run.get("base_sha"),
+                pid=pid,
+                pgid=pgid,
+            )
+
+        schema = None
+        if step["role"] == "planner":
+            schema = get_project_root() / "plan.schema.json"
+            prompt = (
+                f"Inspect the repository read-only and plan 2 to 5 tasks following the schema. "
+                f"Use only {list(VERIFY_COMMANDS)} or null for verify_cmd. Goal: {run['goal']}"
+            )
+            if step["provider"] == "antigravity":
+                return await self.agy.run_structured_plan(
+                    run_id,
+                    wt,
+                    step["model"],
+                    step["effort"],
+                    prompt,
+                    schema,
+                    _on_ev,
+                    _on_sid,
+                    resume_conversation_id=resume_sid,
+                )
+        if step["provider"] == "antigravity":
+            return await self.agy.execute_step(
+                run_id=run_id,
+                step_id=step_id,
+                worktree_path=wt,
+                model=step["model"],
+                effort=step["effort"],
+                sandbox=step["sandbox"],
+                prompt=prompt,
+                resume_conversation_id=resume_sid,
+                on_event=_on_ev,
+                on_session_id=_on_sid,
+            )
+        return await self.codex.execute_step(
+            run_id=run_id,
+            step_id=step_id,
+            worktree_path=wt,
+            model=step["model"],
+            effort=step["effort"],
+            sandbox=step["sandbox"],
+            prompt=prompt,
+            resume_thread_id=resume_sid,
+            output_schema_path=schema,
+            on_event=_on_ev,
+            on_session_id=_on_sid,
+        )
+
+    async def _run_verification_gate(
+        self,
+        run: dict[str, Any],
+        step: dict[str, Any],
+        attempt: int,
+    ) -> tuple[bool, str]:
+        if run["simulate"]:
+            await asyncio.sleep(0.4)
+            if step["task_id"] == "t2" and attempt == 1:
+                return (
+                    False,
+                    "FAILED tests/test_core.py::test_concurrent_burst - AssertionError: burst limit exceeded under parallel threads",
+                )
+            if not step.get("verify_cmd"):
+                return (True, "Read-only review completed (no test command required).")
+            return (True, f"$ {step['verify_cmd']}\n4 passed in 0.18s (exit 0)")
+
+        wt = run["worktree_path"]
+        deleted_tests = await list_deleted_test_files(wt, run["base_sha"])
+        if deleted_tests:
+            return (False, f"Tamper check failed: test files removed or disabled: {deleted_tests}")
+
+        vcmd = step.get("verify_cmd")
+        if not vcmd:
+            return (True, "No verify_cmd specified.")
+
+        if vcmd not in VERIFY_COMMANDS or not self.db.command_approved(run["id"], step["id"], vcmd):
+            raise ValueError("Unapproved verification command")
+        try:
+            rc, out, err = await capture(VERIFY_COMMANDS[vcmd], wt, timeout=300)
+        except TimeoutError:
+            return False, f"Verification timed out: {vcmd}"
+        output = (out + b"\n" + err).decode(errors="replace").strip()
+        return rc == 0, f"$ {vcmd} (exit {rc})\n{output}"
+
+    async def _run_simulated_worker(
+        self,
+        run: dict[str, Any],
+        step: dict[str, Any],
+        attempt: int,
+        trigger_sim_pause: bool,
+    ) -> WorkerOutcome:
+        run_id = run["id"]
+        step_id = step["id"]
+        sid = f"sim-{step['provider']}-{step['task_id']}"
+        self.db.upsert_worker_session(
+            run_id=run_id,
+            step_id=step_id,
+            engine=step["provider"],
+            model=step["model"],
+            effort=step["effort"],
+            worktree_path=run["worktree_path"],
+            status="RUNNING",
+            external_session_id=sid,
+            base_sha=run.get("base_sha"),
+        )
+        await self.emit(
+            run_id,
+            "worker_init",
+            {
+                "engine": step["provider"],
+                "session_id": sid,
+                "model": step["model"],
+                "effort": step["effort"],
+            },
+            step_id=step_id,
+        )
+        await asyncio.sleep(0.5)
+
+        if trigger_sim_pause:
+            return WorkerOutcome(
+                status="QUOTA_EXHAUSTED",
+                external_session_id=sid,
+                usage=TokenUsage(
+                    input_tokens=4200,
+                    cache_read_tokens=18500,
+                    output_tokens=190,
+                    thinking_tokens=110,
+                    total_tokens=4390,
+                ),
+                error_message="Simulated 5h usage_limit_reached on gpt-6.3-astra (WIP checkpoint saved)",
+                reset_after_seconds=180,
+            )
+
+        await self.emit(
+            run_id,
+            "step_update",
+            {
+                "engine": step["provider"],
+                "step_type": "tool",
+                "tool_name": "write_to_file" if step["sandbox"] == "workspace-write" else "git_diff",
+                "state": "DONE",
+                "text_delta": f"[{step['model']} @ {step['effort']}] Completed attempt {attempt} for {step['task_id']}.",
+            },
+            step_id=step_id,
+        )
+        await asyncio.sleep(0.4)
+
+        cache_tokens = 24600 if attempt > 1 or step["task_id"] != "t1" else 6400
+        inp_tokens = 3100 if attempt > 1 else 11200
+        out_tokens = 840 if step["effort"] in ("high", "xhigh") else 420
+        think_tokens = int(out_tokens * 0.55)
+
+        text = (
+            f"Completed {step['title']} using pinned {step['model']} (effort={step['effort']})."
+            if step["role"] != "security_review"
+            else "Security Audit (read-only): 0 critical issues; 1 advisory warning — validate X-Forwarded-For against trusted_proxies before rate-limit keying."
+        )
+        return WorkerOutcome(
+            status="SUCCESS",
+            response_text=text,
+            external_session_id=sid,
+            usage=TokenUsage(
+                input_tokens=inp_tokens,
+                cache_read_tokens=cache_tokens,
+                output_tokens=out_tokens,
+                thinking_tokens=think_tokens,
+                total_tokens=inp_tokens + out_tokens,
+            ),
+            exit_code=0,
+        )
