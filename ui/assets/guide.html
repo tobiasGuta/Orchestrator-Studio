@@ -1,0 +1,365 @@
+<div class="guideBar">
+  <h2 id="guideTitle">
+    <svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#layers" /></svg> Studio guide
+  </h2>
+  <button class="icon" aria-label="Close guide" data-close>
+    <svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#x" /></svg>
+  </button>
+</div>
+<div class="guideBody">
+  <div class="guideIndex">
+    <input type="search" placeholder="Search the guide" aria-label="Search the guide" />
+    <nav aria-label="Guide chapters"></nav>
+    <small hidden role="status">No match. Try “quota” or “planner”.</small>
+  </div>
+  <div class="guideReader" tabindex="0" aria-label="Guide content">
+    <article id="start" data-title="First run">
+      <h2>Run your first task</h2>
+      <p>
+        Start with a small change you can check by hand. These examples are starting points. Adjust the roles
+        and effort to fit your project.
+      </p>
+      <div class="profileCheck" aria-live="polite">
+        <strong></strong>
+        <p></p>
+        <button class="guideLink" data-chapter="profiles">Set up a profile →</button>
+      </div>
+      <ol>
+        <li>
+          <b>Choose a trusted Git repository.</b> Select Browse or type the path. For live work, commit the
+          starting files first. Studio creates a separate worktree from HEAD, so uncommitted changes stay
+          behind.
+        </li>
+        <li>
+          <b>Choose a profile.</b> A planner breaks the goal into tasks. Each task goes to an enabled worker
+          in that profile. One worker can handle several tasks.
+        </li>
+        <li>
+          <b>Write a checkable goal.</b> Name the behavior, the boundary and the test.
+          <button class="guideLink" data-chapter="goals">See examples →</button>
+        </li>
+        <li>
+          <b>Rehearse with Dry run.</b> Leave Require approval on and select Launch run. Explore the graph and
+          approve the simulated tasks. The plan, edits, test results and usage are simulated. No model turns
+          or Git changes occur.
+        </li>
+        <li>
+          <b>Launch a new live run.</b> Check quotas, turn Dry run off and launch again. Planning uses
+          subscription quota before approval. Review the new plan and commands before proceeding.
+        </li>
+      </ol>
+      <p>
+        Already running? <button class="guideLink" data-chapter="review">Review a plan and merge →</button>
+      </p>
+    </article>
+    <article id="profiles" data-title="Agents & profiles">
+      <h2>Choose who does the work</h2>
+      <p>
+        A role defines an agent’s job and permissions. A profile picks one enabled read-only planner and at
+        least one other enabled worker. Use a single provider or mix providers.
+      </p>
+      <h3>Build a Codex-only profile</h3>
+      <ol>
+        <li>
+          Under <b>Role settings</b>, choose <b>+ Profile</b>. Give it a name and select an existing planner
+          and worker to start. Choose <b>Apply changes</b>. You can replace these selections before saving.
+        </li>
+        <li>
+          Choose <b>+ Role</b> for each missing role below. New roles join the selected profile as workers and
+          start read-only. Expand each role, choose the Codex provider and check its model, permissions and
+          effort.
+        </li>
+        <li>
+          Fill in the
+          <button class="guideLink" data-chapter="roles">role descriptions and instructions</button>. In
+          <b>Edit profile</b>, select your new planner, then select only the workers you want. Apply changes
+          and <b>Save</b> the role settings.
+        </li>
+      </ol>
+      <table>
+        <caption>
+          Example for a bug fix
+        </caption>
+        <thead>
+          <tr>
+            <th>Role</th>
+            <th>Sandbox</th>
+            <th>Effort</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Planner</td>
+            <td>read-only</td>
+            <td>High</td>
+          </tr>
+          <tr>
+            <td>Implementation</td>
+            <td>workspace-write</td>
+            <td>Medium</td>
+          </tr>
+          <tr>
+            <td>Review</td>
+            <td>read-only</td>
+            <td>High</td>
+          </tr>
+        </tbody>
+      </table>
+      <p>
+        For a review-only profile, leave out Implementation. For Antigravity only, select Antigravity for all
+        three roles and pick available models. For a mixed team, try an Antigravity planner with Codex
+        workers. Check every selected role before launch.
+      </p>
+      <h3>Keep profiles independent</h3>
+      <p>
+        Editing a shared role affects future runs in every profile that uses it. Choose
+        <b>Duplicate</b> before changing its provider, instructions or effort for one profile. Deselect the
+        original in that profile. Remember profile saves a path preference in this browser.
+      </p>
+    </article>
+    <article id="roles" data-title="Role templates">
+      <h2>Write a clear responsibility</h2>
+      <p>
+        <b>Responsibility shown to planner</b> tells the planner when to assign work to a worker. Name the
+        action, scope and expected result. <b>Agent instructions</b> tell that role how to work, what to
+        preserve and what evidence to return.
+      </p>
+      <p>
+        “Handle backend stuff” could mean editing, testing or reviewing. “Fix pricing calculations in the cart
+        module and report which totals changed” gives the planner a specific job to assign.
+      </p>
+      <h3>Planner · read-only</h3>
+      <p>
+        The profile selects the planner directly. Put planning rules in its instructions. The planner sees
+        worker IDs, names, responsibilities and sandboxes. Include essential assignment details in the
+        responsibility.
+      </p>
+      <blockquote data-copy="Planner responsibility">
+        Turn a bug report into small tasks with clear dependencies and verification steps.
+      </blockquote>
+      <blockquote data-copy="Planner instructions">
+        Use available read-only tools. Assign edits to a worker with write access. Schedule review after the
+        fix. Use the project’s supported test command when appropriate. Flag missing context instead of
+        inventing file paths.
+      </blockquote>
+      <h3>Implementation · workspace-write</h3>
+      <blockquote data-copy="Worker responsibility">
+        Fix incorrect totals in the cart module. Preserve the public interface and report the behavior that
+        changed.
+      </blockquote>
+      <blockquote data-copy="Worker instructions">
+        Reproduce the failing case, then make the smallest change that fixes it. Preserve existing assertions.
+        Leave changes uncommitted for Studio. Report changed files, checks performed and any remaining
+        uncertainty.
+      </blockquote>
+      <h3>Review · read-only</h3>
+      <blockquote data-copy="Reviewer responsibility">
+        Review the completed cart change for pricing regressions and missing edge cases. Report findings
+        without editing files.
+      </blockquote>
+      <blockquote data-copy="Reviewer instructions">
+        Compare the changed code with the original behavior. Check empty carts, zero quantity and mixed
+        quantities. For each issue give the file, a failing input and the expected result. State which checks
+        you could not run.
+      </blockquote>
+      <p>
+        Copy one field at a time and adapt it to your repository. Keep secrets out of roles, goals and logs.
+        Studio stores role settings in orchestrator.yaml and snapshots them with new runs.
+      </p>
+    </article>
+    <article id="effort" data-title="Reasoning effort">
+      <h2>Match effort to uncertainty</h2>
+      <p>
+        Base Effort sets the starting reasoning level. A higher level can help with difficult trade-offs and
+        may take longer or use more quota. Treat the levels below as starting points for your own experiments.
+      </p>
+      <dl>
+        <dt>Low · mechanical work</dt>
+        <dd>
+          Try it for a local rename or a fixture that follows an existing pattern. Check that the scope really
+          is small.
+        </dd>
+        <dt>Medium · a bounded change</dt>
+        <dd>Start here for a reproducible bug with a failing test, such as an incorrect cart total.</dd>
+        <dt>High · interacting constraints</dt>
+        <dd>Try it for planning across modules, debugging a race or reviewing authorization boundaries.</dd>
+        <dt>Xhigh or Max · a specific hard question</dt>
+        <dd>
+          Consider these when a difficult invariant remains unresolved after a focused attempt. First check
+          that the agent has the relevant files, failure output and a clear goal.
+        </dd>
+      </dl>
+      <h3>Configure a retry</h3>
+      <p>
+        For a Medium implementation role, try <code>high, xhigh</code> in <b>Escalation Ladder</b> if both
+        levels are offered. On an eligible verification retry Studio chooses the next higher listed effort on
+        the same model. Leave it empty to keep effort fixed. Retry limits and repeated failures can stop the
+        run earlier.
+      </p>
+      <p>
+        Use the levels offered for your model. If only Default appears, keep it. A quota pause never triggers
+        a model swap or an effort downgrade. You can adjust a pending task’s effort before approval.
+      </p>
+      <p>
+        Compare similar tasks in <b>Timeline</b>, <b>Usage</b> and <b>Verification</b>. If stronger reasoning
+        costs more time without improving the result, try a clearer test or narrower task.
+      </p>
+    </article>
+    <article id="goals" data-title="Engineering goals">
+      <h2>Give the run a finish line</h2>
+      <p>
+        Keep reusable rules in the role. In <b>Engineering goal</b>, give this run a concrete outcome,
+        relevant context, limits and a way to check the result. Replace names and commands in these examples
+        with your own.
+      </p>
+      <h3>Bug fix · needs a writer</h3>
+      <blockquote data-copy="Cart example">
+        Fix total_cents in cart.py. The mixed-quantity case returns 524 instead of 573 cents. Multiply each
+        unit price by its quantity and preserve the function signature. Keep test_cart.py unchanged. Verify
+        with pytest -q, then have a read-only reviewer check empty carts and zero quantities.
+      </blockquote>
+      <h3>Investigation · read-only</h3>
+      <blockquote data-copy="Review example">
+        Trace how POST /orders handles duplicate requests. Inspect the handler, storage layer and tests
+        without editing files. Return the relevant file locations, a concrete failure scenario if one exists,
+        and the smallest test that could confirm it. Separate observations from guesses.
+      </blockquote>
+      <h3>Feature · separate implementation and review</h3>
+      <blockquote data-copy="Feature example">
+        Add an optional status filter to GET /orders. Keep unfiltered results and pagination unchanged. Cover
+        valid, unknown and missing status values in the existing API tests. Run pytest -q. After
+        implementation, review compatibility with existing clients.
+      </blockquote>
+      <p>
+        For a large migration, first request an inventory and risks. Use the findings to scope a second run to
+        one independently testable change.
+      </p>
+    </article>
+    <article id="review" data-title="Approval & merge">
+      <h2>Check the work before merging</h2>
+      <h3>Before approval</h3>
+      <p>
+        In <b>Run monitor</b>, select a graph node to inspect its task. Check the assigned role, sandbox,
+        effort and test command. A reviewer should depend on the change it reviews. Cancel and revise the goal
+        if the plan is wrong.
+      </p>
+      <p class="guideWarning">
+        <b>Only approve trusted projects.</b> Approved verification commands run repository code on your
+        computer outside the agent sandbox. Approval includes retries. A read-only agent can still have a
+        separate host verification step.
+      </p>
+      <p>
+        Studio accepts <code>pytest</code>, <code>pytest -q</code>, <code>python3 -m pytest</code>,
+        <code>npm test</code> or <code>cargo test</code> for that step. Even with Require approval off,
+        planned host commands need approval.
+      </p>
+      <h3>Before Merge Branch</h3>
+      <ol>
+        <li>
+          Read the reviewer’s message in <b>Live stream</b>. A completed review can still report defects.
+        </li>
+        <li>
+          Open <b>Verification</b>. Look for the actual command, exit status and test count. “No verify_cmd
+          specified” means Studio ran no test command for that step.
+        </li>
+        <li>
+          Inspect <b>Diff</b> for unrelated edits, changed assertions and sensitive files. Investigate
+          surprises before merging.
+        </li>
+        <li>
+          In the original checkout, confirm the current branch and working tree with
+          <code>git status -sb</code>. <b>Merge Branch</b> merges into the branch checked out there. It does
+          not push to a remote. Run the checks again after merging.
+        </li>
+      </ol>
+    </article>
+    <article id="recovery" data-title="Setup & recovery">
+      <h2>When a run stalls</h2>
+      <h3>Provider unavailable</h3>
+      <p>
+        On the Studio host, sign in with <code>codex login</code> or <code>agy login</code> for the providers
+        your profile uses. Use subscription sign-in. Studio pins Codex to gpt-6.3-astra. Check that the
+        selected model is available to your account.
+      </p>
+      <p>
+        For Antigravity, keep <code>useAiCredits</code> false in <code>~/.gemini/config/config.json</code> and
+        <code>useG1Credits</code> false in <code>~/.gemini/antigravity-cli/settings.json</code>. Preserve the
+        other settings. From Studio’s directory with the virtual environment active, check both providers
+        using the command below.
+      </p>
+      <blockquote data-copy="Environment check">python verify_env.py --probe-quota</blockquote>
+      <h3>Paused for quota</h3>
+      <p>
+        Refresh quotas. Check both the 5-hour and weekly windows for the relevant pool. A healthy short window
+        can coexist with an exhausted week. If capacity is exhausted or cannot be confirmed, Studio pauses and
+        records a worktree checkpoint.
+      </p>
+      <p>
+        Leave the worktree intact. With automatic resumption, Studio checks again after the reset and buffer.
+        For manual recovery use <b>Verify Quota &amp; Resume</b>. A fresh check must confirm capacity. To
+        choose different agents, start a new run explicitly.
+      </p>
+      <h3>Resume or retry?</h3>
+      <p>
+        <b>Resume</b> continues the saved run with its original roles. <b>Retry</b> starts a separate run
+        using the profile’s current settings and can consume more quota. If the profile was deleted, select
+        another under New run.
+      </p>
+      <h3>Permission denied or repeated failures</h3>
+      <p>
+        Read the first failure in Live stream. For a blocked planner command, supply the relevant file context
+        and ask for read-only tools. For a missing dependency, check the worktree environment. Increasing
+        effort cannot install missing tools or grant permissions.
+      </p>
+    </article>
+    <article id="sources" data-title="Further reading">
+      <h2>Where the guidance comes from</h2>
+      <p>
+        The templates and suggested effort levels are Studio examples. The provider references below explain
+        the principles behind them. Studio’s profiles, approval steps and retry rules are local features.
+      </p>
+      <h3>Writing and dividing work</h3>
+      <ul>
+        <li>
+          <a href="https://developers.openai.com/codex/learn/best-practices/"
+            >OpenAI · Codex best practices</a
+          >
+          covers context, constraints, repository instructions and checking outcomes.
+        </li>
+        <li>
+          <a href="https://developers.openai.com/cookbook/examples/codex/using_goals_in_codex"
+            >OpenAI · Using goals</a
+          >
+          explains how to make success measurable. Studio sends a normal task prompt.
+        </li>
+        <li>
+          <a href="https://developers.openai.com/codex/subagents/">OpenAI · Subagents</a> discusses
+          independent research and the conflicts that simultaneous edits can cause. Studio schedules its own
+          workers.
+        </li>
+      </ul>
+      <h3>Model settings and permissions</h3>
+      <ul>
+        <li>
+          <a href="https://antigravity.google/docs/cli/commands/effort/">Google · Antigravity effort</a>
+          explains why different models offer different levels.
+        </li>
+        <li>
+          <a href="https://antigravity.google/docs/cli/headless/">Google · Headless mode</a> and
+          <a href="https://antigravity.google/docs/permissions/?tab=cli">CLI permissions</a> describe
+          unattended tasks and tool access.
+        </li>
+        <li>
+          <a href="https://developers.openai.com/codex/security/">OpenAI · Codex security</a> covers sandbox
+          boundaries and approvals.
+        </li>
+        <li>
+          <a href="https://git-scm.com/docs/git-worktree">Git · Worktrees</a> explains how separate checkouts
+          share repository history.
+        </li>
+      </ul>
+      <p>Links open in a new tab. You can read the entire guide locally without contacting a provider.</p>
+    </article>
+    <div class="guidePager"><button data-prev></button><button data-next></button></div>
+  </div>
+</div>

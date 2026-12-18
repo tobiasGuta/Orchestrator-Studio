@@ -7,6 +7,8 @@
     <script src="/assets/prism.min.js" data-manual></script>
     <script src="/assets/theme.js"></script>
     <link rel="stylesheet" href="/assets/studio.css" />
+    <link rel="stylesheet" href="/assets/guide.css" />
+    <script defer src="/assets/guide.js"></script>
   </head>
   <body>
     <header>
@@ -78,6 +80,11 @@
         <h1>Workspace</h1>
         <div class="tools">
           <small id="updated"></small
+          ><button data-guide="start" aria-haspopup="dialog">
+            <svg class="ico" aria-hidden="true" viewBox="0 0 24 24">
+              <path d="M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14" />
+            </svg>
+            Guide</button
           ><button data-action="refreshQuotas" id="refresh">
             <svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#refresh-cw" /></svg> Refresh
             quotas
@@ -147,13 +154,19 @@
                 <button id="chooseRepo" class="primary" disabled>Select repository</button>
               </div>
             </dialog>
-            <label class="field"
-              >Engineering goal<textarea
+            <div class="field">
+              <div class="row">
+                <label for="goalInput">Engineering goal</label
+                ><button type="button" class="guideLink" data-guide="goals" aria-haspopup="dialog">
+                  See examples
+                </button>
+              </div>
+              <textarea
                 id="goalInput"
                 rows="3"
                 placeholder="Describe what you want the agents to build or fix…"
               ></textarea>
-            </label>
+            </div>
             <div id="quotaWarning" role="status" hidden></div>
             <div class="row launch">
               <div class="tools">
@@ -239,7 +252,10 @@
               <button id="editProfile">Edit profile</button><button id="addProfile">+ Profile</button
               ><button id="addRole">+ Role</button>
             </div>
-            <small>Roles are shared across profiles.</small>
+            <div class="row roleHelp">
+              <small>Roles are shared across profiles.</small>
+              <button class="guideLink" data-guide="roles" aria-haspopup="dialog">Role guide</button>
+            </div>
             <div id="draftNote" hidden>Unsaved changes <button id="discardRoles">Discard</button></div>
             <div id="rolesContainer"></div>
             <dialog id="profileEditor">
@@ -595,7 +611,8 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
         if (!state.config) return;
         const key = remembered();
         if (key && Object.hasOwn(state.config.profiles, key)) selectedProfile = key;
-        else if (!selectedProfile || $("rememberProfile").checked) selectedProfile = state.config.default_profile;
+        else if (!selectedProfile || $("rememberProfile").checked)
+          selectedProfile = state.config.default_profile;
         renderRoles();
       }
       $("repoPath").addEventListener("change", restoreProject);
@@ -806,7 +823,7 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
             <label class="field" style="margin-top:6px;">Escalation Ladder (comma-separated, same model)
               <input type="text" value="${esc((r.escalate_to || []).join(", "))}" data-role="${esc(name)}" data-field="escalate_to" placeholder="high, xhigh" />
             </label>
-          <div class="registryActions"><button data-role-action="copy">Duplicate</button><button data-role-action="toggle">${r.enabled ? "Disable" : "Enable"}</button><button data-role-action="remove">Delete</button></div>
+          <button class="guideLink" data-guide="effort" aria-haspopup="dialog">How to choose effort</button><div class="registryActions"><button data-role-action="copy">Duplicate</button><button data-role-action="toggle">${r.enabled ? "Disable" : "Enable"}</button><button data-role-action="remove">Delete</button></div>
           </details>
         `;
           })

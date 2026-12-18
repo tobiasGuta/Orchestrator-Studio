@@ -10,15 +10,21 @@ A local, loopback-only (`127.0.0.1`) Python FastAPI + WebSocket orchestrator tha
 * **Strict Pinning (Zero Architecture Compromise):** Never downgrades reasoning effort or swaps models when credits run low. Instead, checkpoints dirty files as a WIP commit inside an isolated peer Git worktree, parks the blocked provider's step in `PAUSED_QUOTA`, runs any independent DAG steps assigned to the other provider, and resumes cleanly once live quota probes verify refresh.
 * **Loopback-Only Security:** Bound strictly to `127.0.0.1` with `Host` and WebSocket `Origin` checks, zero-overage preflight enforcement, and stripped API-key worker environments.
 
+## In-app guide
+
+Open **Guide** next to **Refresh quotas** for a walkthrough, a check of the selected profile, copyable role instructions and example goals. **Role guide** in Role settings opens the templates directly. The guide runs locally. External references open only when selected.
+
+The included Default profile is read-only. For edits, add a worker with `workspace-write` and save the profile. See [the hybrid example](examples/hybrid.yaml) for an optional four-role setup. The multi-provider tests use this example independently of your saved roles.
+
 ## Quickstart
 
-### 1. Authenticate Both CLIs (Consumer Subscriptions)
+### 1. Sign in to the providers in your profile
 ```bash
 agy login
 codex login
 ```
 
-Disable Google AI credit overages in both files so automated loops stop cleanly at your plan quota:
+If you use Antigravity, disable Google AI credit overages in both files so automated loops stop cleanly at your plan quota:
 * `~/.gemini/config/config.json` -> `{"useAiCredits": false}`
 * `~/.gemini/antigravity-cli/settings.json` -> `{"useG1Credits": false}`
 
