@@ -1,868 +1,1140 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Orchestrator Studio — Cross-Subscription Local Control Plane</title>
-  <style>
-    :root {
-      --bg: #0b0e14;
-      --surface: #121722;
-      --surface-2: #181f2e;
-      --border: #252f44;
-      --border-strong: #33415c;
-      --text: #e6ecf5;
-      --muted: #8b9bb4;
-      --agy: #22d3ee;
-      --agy-bg: rgba(34, 211, 238, 0.12);
-      --oai: #a78bfa;
-      --oai-bg: rgba(167, 139, 250, 0.14);
-      --ok: #34d399;
-      --ok-bg: rgba(52, 211, 153, 0.13);
-      --warn: #fbbf24;
-      --warn-bg: rgba(251, 191, 36, 0.14);
-      --err: #fb7185;
-      --err-bg: rgba(251, 113, 133, 0.14);
-      --accent: #3b82f6;
-      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
-      --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      background: var(--bg);
-      color: var(--text);
-      font-family: var(--sans);
-      font-size: 13px;
-      line-height: 1.45;
-      min-height: 100vh;
-      display: flex;
-      flex-direction: column;
-    }
-    header {
-      background: var(--surface);
-      border-bottom: 1px solid var(--border);
-      padding: 10px 18px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 16px;
-      flex-wrap: wrap;
-    }
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      font-weight: 700;
-      font-size: 15px;
-      letter-spacing: -0.01em;
-    }
-    .brand-dot {
-      width: 10px;
-      height: 10px;
-      border-radius: 50%;
-      background: var(--ok);
-      box-shadow: 0 0 10px var(--ok);
-    }
-    .brand-dot.offline { background: var(--err); box-shadow: 0 0 10px var(--err); }
-    .pill-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-    .pill {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      padding: 4px 10px;
-      border-radius: 999px;
-      font-size: 11.5px;
-      font-weight: 600;
-      border: 1px solid var(--border);
-      background: var(--surface-2);
-      color: var(--muted);
-    }
-    .pill.ok { color: var(--ok); border-color: rgba(52,211,153,0.35); background: var(--ok-bg); }
-    .pill.warn { color: var(--warn); border-color: rgba(251,191,36,0.35); background: var(--warn-bg); }
-    .pill.err { color: var(--err); border-color: rgba(251,113,133,0.35); background: var(--err-bg); }
-    .pill.agy { color: var(--agy); border-color: rgba(34,211,238,0.35); background: var(--agy-bg); }
-    .pill.oai { color: var(--oai); border-color: rgba(167,139,250,0.35); background: var(--oai-bg); }
-
-    .quota-strip {
-      background: #0e131d;
-      border-bottom: 1px solid var(--border);
-      padding: 8px 18px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 14px;
-      flex-wrap: wrap;
-    }
-    .quota-cards { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
-    .qcard {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 6px 11px;
-    }
-    .qbar-wrap { width: 84px; height: 6px; background: #1e293b; border-radius: 999px; overflow: hidden; }
-    .qbar { height: 100%; background: var(--ok); transition: width 0.3s ease; }
-    .qbar.low { background: var(--warn); }
-    .qbar.zero { background: var(--err); }
-
-    .layout {
-      flex: 1;
-      display: grid;
-      grid-template-columns: minmax(280px, 340px) minmax(0, 1fr);
-      min-height: 0;
-    }
-    @media (max-width: 1020px) {
-      .layout { grid-template-columns: 1fr; }
-    }
-    aside {
-      background: var(--surface);
-      border-right: 1px solid var(--border);
-      padding: 14px;
-      display: flex;
-      flex-direction: column;
-      gap: 16px;
-      overflow-y: auto;
-      min-width: 0;
-    }
-    main {
-      padding: 16px 18px;
-      display: flex;
-      flex-direction: column;
-      gap: 14px;
-      overflow-y: auto;
-      min-width: 0;
-    }
-    .section-title {
-      font-size: 11px;
-      font-weight: 700;
-      text-transform: uppercase;
-      letter-spacing: 0.08em;
-      color: var(--muted);
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      margin-bottom: 8px;
-    }
-    .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 12px;
-    }
-    .role-card {
-      background: var(--surface-2);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 10px;
-      margin-bottom: 8px;
-      min-width: 0;
-    }
-    .role-head {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      margin-bottom: 8px;
-      font-weight: 700;
-    }
-    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
-    label.field { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--muted); min-width: 0; }
-    input, select, textarea {
-      background: var(--bg);
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 6px 8px;
-      font-family: inherit;
-      font-size: 12px;
-    }
-    input:not([type="checkbox"]), select, textarea { width: 100%; min-width: 0; }
-    input:focus, select:focus, textarea:focus {
-      outline: none;
-      border-color: var(--accent);
-    }
-    button {
-      background: var(--surface-2);
-      color: var(--text);
-      border: 1px solid var(--border-strong);
-      border-radius: 6px;
-      padding: 6px 12px;
-      font-size: 12px;
-      font-weight: 600;
-      cursor: pointer;
-      transition: background 0.15s, border-color 0.15s;
-    }
-    button:hover { background: #222c42; border-color: #4a5e85; }
-    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-    button.primary:hover { background: #2563eb; }
-    button.ok { background: #059669; border-color: #059669; color: #fff; }
-    button.warn { background: #b45309; border-color: #d97706; color: #fff; }
-    button.err { background: #be123c; border-color: #e11d48; color: #fff; }
-    button.sm { padding: 4px 8px; font-size: 11px; }
-    button:disabled { opacity: 0.45; cursor: not-allowed; }
-
-    .launcher {
-      display: grid;
-      grid-template-columns: 200px 1fr auto;
-      gap: 10px;
-      align-items: end;
-    }
-    @media (max-width: 820px) {
-      .launcher { grid-template-columns: 1fr; }
-    }
-    .toggle-row {
-      display: flex;
-      gap: 16px;
-      align-items: center;
-      margin-top: 8px;
-      flex-wrap: wrap;
-      color: var(--muted);
-      font-size: 12px;
-    }
-    .toggle-row label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
-
-    .run-list { display: flex; flex-direction: column; gap: 6px; max-height: 250px; overflow-y: auto; }
-    .run-item {
-      background: var(--surface-2);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 8px 10px;
-      cursor: pointer;
-      display: flex;
-      flex-direction: column;
-      gap: 3px;
-    }
-    .run-item.active { border-color: var(--accent); background: rgba(59,130,246,0.1); }
-    .run-item-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
-    .run-goal { color: var(--muted); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-
-    .dag-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-      gap: 10px;
-    }
-    .step-card {
-      background: var(--surface-2);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 12px;
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-    }
-    .step-card.RUNNING { border-color: var(--accent); box-shadow: 0 0 0 1px rgba(59,130,246,0.3); }
-    .step-card.PAUSED_QUOTA { border-color: var(--warn); background: rgba(251,191,36,0.06); }
-    .step-card.SUCCEEDED { border-color: rgba(52,211,153,0.45); }
-    .step-card.FAILED { border-color: rgba(251,113,133,0.5); }
-
-    .meta-line { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; font-size: 11px; color: var(--muted); }
-    .mono { font-family: var(--mono); }
-    .pause-banner {
-      background: var(--warn-bg);
-      border: 1px solid rgba(251,191,36,0.4);
-      border-radius: 6px;
-      padding: 7px 9px;
-      font-size: 11.5px;
-      color: #fde68a;
-    }
-
-    .tabs { display: flex; flex-wrap: wrap; gap: 6px; border-bottom: 1px solid var(--border); padding-bottom: 8px; margin-bottom: 10px; }
-    .tab { background: transparent; border: 1px solid transparent; color: var(--muted); }
-    .tab.active { background: var(--surface-2); border-color: var(--border-strong); color: var(--text); }
-
-    .log-box {
-      background: #070a0f;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 10px;
-      font-family: var(--mono);
-      font-size: 11.5px;
-      height: 310px;
-      overflow-y: auto;
-      white-space: pre-wrap;
-      word-break: break-word;
-    }
-    .diff-add { color: #4ade80; }
-    .diff-del { color: #fb7185; }
-    .diff-hunk { color: #38bdf8; }
-    .ev-line { margin-bottom: 5px; border-bottom: 1px solid rgba(255,255,255,0.04); padding-bottom: 4px; }
-    .ev-ts { color: #64748b; margin-right: 6px; }
-    .ev-kind { color: #93c5fd; font-weight: 700; margin-right: 6px; }
-  </style>
-</head>
-<body>
-  <header>
-    <div class="brand">
-      <span id="wsDot" class="brand-dot offline"></span>
-      <span>Orchestrator Studio</span>
-      <span class="pill ok">Strict Pinning ON</span>
-      <span class="pill">127.0.0.1 Loopback</span>
-    </div>
-    <div class="pill-row" id="healthPills">
-      <span class="pill">Checking local CLIs...</span>
-    </div>
-  </header>
-
-  <div class="quota-strip">
-    <div class="quota-cards" id="quotaCards">
-      <span style="color: var(--muted); font-size: 12px;">Click "Refresh Live Quotas" to probe <code>agy usage --json</code> &amp; <code>codex app-server</code></span>
-    </div>
-    <div class="pill-row">
-      <button class="sm" data-action="refreshQuotas">Refresh Live Quotas</button>
-      <button class="sm" data-action="recheckHealth">Recheck Preflight</button>
-    </div>
-  </div>
-
-  <div class="layout">
-    <aside>
-      <div>
-        <div class="section-title">
-          <span>Strict Role Pinning</span>
-          <button class="sm primary" data-action="saveRoleConfig">Save YAML</button>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Orchestrator Studio — Cross-Subscription Local Control Plane</title>
+    <script src="/assets/theme.js"></script>
+    <link rel="stylesheet" href="/assets/studio.css" />
+  </head>
+  <body>
+    <header>
+      <div class="wrap row">
+        <div class="brand">
+          <b
+            ><svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#layers" /></svg></b
+          >Orchestrator Studio
         </div>
-        <div style="font-size: 11px; color: var(--muted); margin-bottom: 8px;">
-          No model fallback &bull; No effort downgrade. Exhausted windows checkpoint &amp; pause cleanly.
-        </div>
-        <div id="rolesContainer"></div>
-      </div>
-
-      <div>
-        <div class="section-title">
-          <span>Durable Runs (SQLite WAL)</span>
-          <button class="sm" data-action="loadRuns">Reload</button>
-        </div>
-        <div class="run-list" id="runList"></div>
-      </div>
-    </aside>
-
-    <main>
-      <div class="card">
-        <div class="section-title"><span>Launch Orchestrated Task</span></div>
-        <div class="launcher">
-          <label class="field">
-            Target Git Repo Path
-            <input id="repoPath" type="text" value="." placeholder="/path/to/your/repo" />
-          </label>
-          <label class="field">
-            Engineering Goal
-            <input id="goalInput" type="text" value="Add thread-safe token-bucket rate limiting to /api/login with unit tests" placeholder="Describe the feature or bug fix..." />
-          </label>
-          <button class="primary" data-action="launchRun">Launch Run</button>
-        </div>
-        <div class="toggle-row">
-          <label><input id="chkApproval" type="checkbox" checked /> Approval Gate (review/override effort before execution)</label>
-          <label><input id="chkSimulate" type="checkbox" checked /> Dry-Run Simulation (test full pipeline without burning quota)</label>
-          <label><input id="chkSimPause" type="checkbox" /> Trigger Simulated PAUSED_QUOTA on t2</label>
+        <div class="tools">
+          <span class="connection"><i id="wsDot" class="offline"></i><span></span></span
+          ><span class="strict"
+            ><svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#lock-keyhole" /></svg> Strict
+            pinning</span
+          >
+          <button data-action="recheckHealth" id="healthPills" title="Recheck preflight">
+            <svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#shield-check" /></svg> Checking
+            setup
+          </button>
+          <button
+            id="appearanceButton"
+            class="icon"
+            popovertarget="appearance"
+            title="Appearance"
+            aria-label="Appearance"
+          >
+            <svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#palette" /></svg>
+          </button>
         </div>
       </div>
-
-      <div class="card" id="activeRunCard">
-        <div class="section-title">
-          <span id="activeRunTitle">No Run Selected</span>
-          <div class="pill-row" id="activeRunActions"></div>
-        </div>
-        <div id="activeRunMeta" class="meta-line" style="margin-bottom: 10px;"></div>
-        <div class="dag-grid" id="dagGrid">
-          <div style="color: var(--muted);">Launch a run above or select one from the SQLite run history.</div>
+    </header>
+    <section popover id="appearance" aria-labelledby="appearanceTitle">
+      <div class="row">
+        <h2 id="appearanceTitle">Appearance</h2>
+        <button
+          class="icon"
+          popovertarget="appearance"
+          popovertargetaction="hide"
+          aria-label="Close appearance"
+        >
+          <svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#x" /></svg>
+        </button>
+      </div>
+      <div class="modes" role="group" aria-label="Color mode">
+        <button data-mode="light">
+          <svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#sun" /></svg> Light</button
+        ><button data-mode="dark">
+          <svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#moon" /></svg> Dark</button
+        ><button data-mode="system">
+          <svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#monitor" /></svg> System
+        </button>
+      </div>
+      <h3>Theme</h3>
+      <div id="presets"></div>
+      <div class="row">
+        <h3>Custom colors</h3>
+        <button id="resetColors">
+          <svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#rotate-ccw" /></svg> Reset
+        </button>
+      </div>
+      <div class="colors">
+        <label>Accent<input type="color" id="accentColor" /></label>
+        <label>Surface tint<input type="color" id="tintColor" /></label>
+      </div>
+    </section>
+    <div class="wrap page">
+      <div class="row heading">
+        <h1>Workspace</h1>
+        <div class="tools">
+          <small id="updated"></small
+          ><button data-action="refreshQuotas" id="refresh">
+            <svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#refresh-cw" /></svg> Refresh
+            quotas
+          </button>
         </div>
       </div>
-
-      <div class="card">
-        <div class="tabs">
-          <button class="tab active" data-tab="stream" >Live NDJSON Stream</button>
-          <button class="tab" data-tab="diff" >Git Worktree Diff</button>
-          <button class="tab" data-tab="verify" >Verification &amp; Audit</button>
-          <button class="tab" data-tab="yaml" >orchestrator.yaml</button>
-        </div>
-        <div id="tab-stream" class="log-box"></div>
-        <div id="tab-diff" class="log-box" style="display:none;"></div>
-        <div id="tab-verify" class="log-box" style="display:none;"></div>
-        <div id="tab-yaml" class="log-box" style="display:none;"></div>
-      </div>
-    </main>
-  </div>
-
-  <script>
-    let state = {
-      config: null,
-      yaml: "",
-      catalog: {},
-      providerModels: { antigravity: [], openai: ["gpt-6.3-astra"] },
-      runs: [],
-      activeRunId: null,
-      activeRun: null,
-      events: [],
-      activeTab: "stream",
-      approvalOverrides: {},
-    };
-
-    const $ = (id) => document.getElementById(id);
-
-    function esc(str) {
-      return String(str ?? "").replace(/[&<>"']/g, (c) => ({ "'": "&#39;", "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
-    }
-
-    function connectWS() {
-      const proto = location.protocol === "https:" ? "wss:" : "ws:";
-      const ws = new WebSocket(`${proto}//${location.host}/ws`);
-      let ping;
-      ws.onopen = () => {
-        $("wsDot").classList.remove("offline");
-        ping = setInterval(() => { if (ws.readyState === 1) ws.send("ping"); }, 20000);
-      };
-      ws.onclose = () => {
-        clearInterval(ping);
-        $("wsDot").classList.add("offline");
-        setTimeout(connectWS, 2500);
-      };
-      ws.onmessage = (msg) => {
-        if (msg.data === "pong") return;
-        const data = JSON.parse(msg.data);
-        if (data.type === "run_state" && data.run) {
-          upsertRunSummary(data.run);
-          if (state.activeRunId === data.run.id) {
-            state.activeRun = data.run;
-            renderActiveRun();
-            if (state.activeTab === "diff") loadDiff(data.run.id).catch(showError);
-          }
-        } else if (data.type === "event" && data.event) {
-          if (state.activeRunId === data.event.run_id) {
-            state.events.push(data.event);
-            renderStream();
-          }
-        } else if (data.type === "quota_update") {
-          renderQuotas(data.quotas);
-        } else if (data.type === "config_updated") {
-          state.config = data.config;
-          state.yaml = data.yaml;
-          renderRoles();
-          renderYaml();
-        }
-      };
-    }
-
-    async function api(path, opts = {}) {
-      const res = await fetch(path, {
-        headers: { "Content-Type": "application/json" },
-        ...opts,
-      });
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({ detail: res.statusText }));
-        const detail = Array.isArray(body.detail) ? body.detail.map(err => err.msg).join("\n") : body.detail;
-        throw new Error(detail || res.statusText);
-      }
-      return res.json();
-    }
-
-    async function loadInitial() {
-      const [health, cfgData, runsData] = await Promise.all([
-        api("/api/health"),
-        api("/api/config"),
-        api("/api/runs"),
-      ]);
-      state.catalog = cfgData.model_catalog || {};
-      state.providerModels = cfgData.provider_models || { antigravity: [], openai: ["gpt-6.3-astra"] };
-      state.config = cfgData.config;
-      state.yaml = cfgData.yaml;
-      state.runs = runsData.runs || [];
-      renderHealth(health.preflight);
-      renderRoles();
-      renderYaml();
-      renderRunList();
-      if (state.runs.length > 0) {
-        selectRun(state.runs[0].id).catch(showError);
-      }
-    }
-
-    function renderHealth(pf) {
-      if (!pf) return;
-      const agy = pf.antigravity || {};
-      const oai = pf.openai || {};
-      const zo = pf.zero_overage || {};
-      $("healthPills").innerHTML = `
-        <span class="pill ${agy.ok ? 'agy' : 'warn'}" title="${esc(agy.auth_detail || agy.detail || '')}">
-          agy: ${agy.installed ? esc(agy.version || 'installed') : 'not found'} ${agy.auth_ok ? '✓' : '⚠'}
-        </span>
-        <span class="pill ${oai.ok ? 'oai' : 'warn'}" title="${esc(oai.auth_detail || oai.detail || '')}">
-          codex: ${oai.installed ? esc(oai.version || 'installed') : 'not found'} ${oai.auth_ok ? '✓' : '⚠'}
-        </span>
-        <span class="pill ${zo.ok ? 'ok' : 'warn'}" title="${esc((zo.issues || []).join('; '))}">
-          Zero-Overage: ${zo.ok ? 'Enforced' : 'Check Config'}
-        </span>
-      `;
-    }
-
-    async function recheckHealth() {
-      const data = await api("/api/health/recheck", { method: "POST" });
-      if (data.model_catalog) state.catalog = data.model_catalog;
-      if (data.provider_models) state.providerModels = data.provider_models;
-      renderHealth(data.preflight);
-      renderRoles();
-    }
-
-    async function refreshQuotas(force = true) {
-      $("quotaCards").innerHTML = `<span style="color:var(--muted);">Probing agy usage --json &amp; codex app-server...</span>`;
-      try {
-        const quotas = await api(`/api/quota?force=${force ? 'true' : 'false'}`);
-        renderQuotas(quotas);
-      } catch (e) {
-        $("quotaCards").innerHTML = `<span class="pill err">Quota probe error: ${esc(e.message)}</span>`;
-      }
-    }
-
-    function renderQuotas(quotas) {
-      const cards = [];
-      for (const prov of ["antigravity", "openai"]) {
-        const rep = quotas[prov];
-        if (!rep) continue;
-        if (!rep.ok) {
-          cards.push(`<div class="qcard"><span class="pill ${prov === 'antigravity' ? 'agy' : 'oai'}">${prov}</span><span style="color:var(--warn);font-size:11px;">${esc(rep.error)}</span></div>`);
-          continue;
-        }
-        for (const b of (rep.buckets || [])) {
-          const pct = b.disabled ? 0 : b.remaining_pct;
-          const cls = pct <= 0 ? "zero" : (pct < 25 ? "low" : "");
-          const resetTxt = b.reset_time ? `resets ${b.reset_time.slice(11, 16)}Z` : "";
-          cards.push(`
-            <div class="qcard" title="${esc(b.pool_name)} (${esc(b.bucket_id)}) ${esc(b.reset_time || '')}">
-              <span class="pill ${prov === 'antigravity' ? 'agy' : 'oai'}">${esc(b.bucket_id)}</span>
-              <div class="qbar-wrap"><div class="qbar ${cls}" style="width:${pct}%"></div></div>
-              <span class="mono" style="font-size:11.5px;">${b.disabled ? 'OFF' : pct + '%'}</span>
-              <span style="font-size:10.5px;color:var(--muted);">${esc(resetTxt)}</span>
+      <div id="quotaCards"></div>
+      <div class="layout">
+        <main>
+          <section class="card composer">
+            <div class="row">
+              <h2>
+                <svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#square-terminal" /></svg> New
+                run
+              </h2>
+              <div class="tools dry">
+                <label class="toggle"><input id="chkSimulate" type="checkbox" checked />Dry run</label>
+                <button aria-label="About dry runs" aria-describedby="dryHelp" class="icon help">
+                  <svg class="ico"><use href="/assets/icons.svg#circle-help" /></svg>
+                </button>
+                <span id="dryHelp" role="tooltip"
+                  >Simulates planning, execution and tests. No AI coding quota is used and repository files
+                  stay unchanged. Disable for a live run.</span
+                >
+              </div>
             </div>
-          `);
+            <div class="field">
+              <label for="repoPath">Repository path</label>
+              <div class="row">
+                <span class="path"
+                  ><svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#folder-git-2" /></svg>
+                  <input id="repoPath" value="." placeholder="/path/to/repo" />
+                </span>
+                <button id="browseRepo" aria-haspopup="dialog">Browse…</button>
+              </div>
+            </div>
+            <dialog id="picker" aria-labelledby="pickerTitle">
+              <div class="row">
+                <h2 id="pickerTitle">Select repository</h2>
+                <button class="icon" id="closePicker" aria-label="Close">
+                  <svg class="ico"><use href="/assets/icons.svg#x" /></svg>
+                </button>
+              </div>
+              <form id="goFolder" class="row">
+                <button type="button" id="goHome">Home</button>
+                <button type="button" id="goUp" aria-label="Parent folder">↑ Up</button>
+                <input id="folderPath" aria-label="Folder path" autofocus />
+                <button>Go</button>
+              </form>
+              <div class="row">
+                <input id="folderFilter" placeholder="Filter folders…" aria-label="Filter folders" />
+                <label><input id="hiddenFolders" type="checkbox" /> Show hidden</label>
+              </div>
+              <div id="folderList"></div>
+              <small id="folderStatus" role="status"></small>
+              <div class="row">
+                <button id="cancelPicker">Cancel</button>
+                <button id="chooseRepo" class="primary" disabled>Select repository</button>
+              </div>
+            </dialog>
+            <label class="field"
+              >Engineering goal<textarea
+                id="goalInput"
+                rows="3"
+                placeholder="Describe what you want the agents to build or fix…"
+              ></textarea>
+            </label>
+            <div class="row launch">
+              <div class="tools">
+                <label><input id="chkApproval" type="checkbox" checked />Require approval</label
+                ><label id="pauseOption" title="Pause the second step to test quota recovery"
+                  ><input id="chkSimPause" type="checkbox" />Simulate quota pause</label
+                >
+              </div>
+              <button class="primary" data-action="launchRun">
+                <svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#play" /></svg> Launch run
+              </button>
+            </div>
+          </section>
+          <section class="card" id="activeRunCard">
+            <div class="row">
+              <h2>
+                <svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#workflow" /></svg> Run
+                monitor
+              </h2>
+              <div class="pill-row">
+                <div class="pill-row" id="activeRunActions"></div>
+                <button class="icon" id="expandRun" aria-label="Expand monitor" title="Expand monitor">
+                  <svg class="ico"><use href="/assets/icons.svg#maximize" /></svg>
+                </button>
+              </div>
+            </div>
+            <div id="activeRunTitle"></div>
+            <div id="activeRunMeta" class="meta-line"></div>
+            <div id="graph"></div>
+            <div class="dag-grid" id="dagGrid">
+              <div class="empty">
+                <div class="flow">
+                  <svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#git-branch" /></svg
+                  ><span></span><svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#cpu" /></svg
+                  ><span></span
+                  ><svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#circle-check" /></svg>
+                </div>
+                <strong>No active run</strong>Launch a run or select one from history.
+              </div>
+            </div>
+            <div class="tabs">
+              <button class="tab active" data-tab="stream">
+                <svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#terminal" /></svg> Live
+                stream
+              </button>
+              <button class="tab" data-tab="usage">
+                <svg class="ico"><use href="/assets/icons.svg#chart-column" /></svg> Usage
+              </button>
+              <button class="tab" data-tab="diff">
+                <svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#git-compare" /></svg> Diff
+              </button>
+              <button class="tab" data-tab="verify">
+                <svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#list-checks" /></svg>
+                Verification
+              </button>
+              <button class="tab" data-tab="yaml">
+                <svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#file-code" /></svg> YAML
+              </button>
+            </div>
+            <div id="tab-usage" style="display: none">No usage yet.</div>
+            <div id="tab-stream" class="log-box">Waiting for events…</div>
+            <div id="tab-diff" class="log-box" style="display: none">No changes yet.</div>
+            <div id="tab-verify" class="log-box" style="display: none">No verification output yet.</div>
+            <div id="tab-yaml" class="log-box" style="display: none"></div>
+          </section>
+        </main>
+        <aside>
+          <section class="card roles">
+            <div class="row">
+              <h2>
+                <svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#sliders-horizontal" /></svg>
+                Role settings
+              </h2>
+              <button class="save" data-action="saveRoleConfig">
+                <svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#save" /></svg> Save
+              </button>
+            </div>
+            <div id="rolesContainer"></div>
+          </section>
+          <section class="card history">
+            <div class="row">
+              <h2>
+                <svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#history" /></svg> Run history
+              </h2>
+              <button class="icon" data-action="loadRuns" aria-label="Reload history">
+                <svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#refresh-cw" /></svg>
+              </button>
+            </div>
+            <div id="runList"></div>
+          </section>
+        </aside>
+      </div>
+    </div>
+    <script>
+      let state = {
+        config: null,
+        yaml: "",
+        catalog: {},
+        providerModels: { antigravity: [], openai: ["gpt-6.3-astra"] },
+        runs: [],
+        activeRunId: null,
+        activeRun: null,
+        events: [],
+        activeTab: "stream",
+        approvalOverrides: {},
+      };
+
+      const $ = (id) => document.getElementById(id);
+
+      function esc(str) {
+        return String(str ?? "").replace(
+          /[&<>"']/g,
+          (c) => ({ "'": "&#39;", "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c],
+        );
+      }
+
+      let folder = null;
+      let requestId = 0;
+      function filterFolders() {
+        const list = $("folderList");
+        list.replaceChildren();
+        if (!folder) return;
+        const query = $("folderFilter").value.toLowerCase();
+        for (const entry of folder.folders) {
+          if (!$("hiddenFolders").checked && entry.name.startsWith(".")) continue;
+          if (!entry.name.toLowerCase().includes(query)) continue;
+          const button = document.createElement("button");
+          button.innerHTML =
+            '<svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#folder-git-2"/></svg>';
+          button.append(entry.name);
+          button.onclick = () => openFolder(entry.path);
+          list.append(button);
+        }
+        if (!list.childElementCount) list.textContent = "No matching folders";
+        list.scrollTop = 0;
+      }
+
+      async function openFolder(path) {
+        const id = ++requestId;
+        folder = null;
+        $("folderPath").value = path;
+        $("folderFilter").value = "";
+        $("goUp").disabled = $("chooseRepo").disabled = true;
+        $("folderStatus").textContent = "Opening folder…";
+        filterFolders();
+        try {
+          const data = await api("/api/folders", { method: "POST", body: JSON.stringify({ path }) });
+          if (id !== requestId) return;
+          folder = data;
+          $("folderPath").value = data.path;
+          $("folderPath").scrollLeft = $("folderPath").scrollWidth;
+          $("goUp").disabled = !data.parent;
+          $("chooseRepo").disabled = !data.repository;
+          $("folderStatus").textContent = data.repository
+            ? "Git repository detected"
+            : "Open a folder containing .git to select it.";
+          filterFolders();
+        } catch (error) {
+          if (id === requestId) $("folderStatus").textContent = error.message;
         }
       }
-      $("quotaCards").innerHTML = cards.join("") || `<span style="color:var(--muted);">No quota buckets returned.</span>`;
-    }
+      $("browseRepo").onclick = () => {
+        $("picker").showModal();
+        openFolder($("repoPath").value.trim() || ".");
+      };
+      $("goHome").onclick = () => openFolder("~");
+      $("goUp").onclick = () => openFolder(folder.parent);
+      $("goFolder").onsubmit = (event) => {
+        event.preventDefault();
+        openFolder($("folderPath").value);
+      };
+      $("folderPath").oninput = () => {
+        ++requestId;
+        $("chooseRepo").disabled = true;
+        $("folderStatus").textContent = "Press Enter to open this path.";
+      };
+      $("folderFilter").oninput = $("hiddenFolders").onchange = filterFolders;
+      $("cancelPicker").onclick = $("closePicker").onclick = () => $("picker").close();
+      $("chooseRepo").onclick = () => {
+        $("repoPath").value = folder.path;
+        $("picker").close();
+      };
+      $("picker").onclose = () => {
+        ++requestId;
+        folder = null;
+        filterFolders();
+      };
 
-    function renderRoles() {
-      if (!state.config) return;
-      const html = Object.entries(state.config.roles).map(([name, r]) => {
-        let models = r.provider === "openai"
-          ? ["gpt-6.3-astra"]
-          : (state.providerModels.antigravity && state.providerModels.antigravity.length
-              ? [...state.providerModels.antigravity]
-              : Object.keys(state.catalog).filter(m => m !== "gpt-6.3-astra"));
-        if (r.provider === "antigravity" && r.model && !models.includes(r.model)) {
-          models.unshift(r.model);
+      function connectWS() {
+        const proto = location.protocol === "https:" ? "wss:" : "ws:";
+        const ws = new WebSocket(`${proto}//${location.host}/ws`);
+        let ping;
+        ws.onopen = () => {
+          $("wsDot").classList.remove("offline");
+          ping = setInterval(() => {
+            if (ws.readyState === 1) ws.send("ping");
+          }, 20000);
+        };
+        ws.onclose = () => {
+          clearInterval(ping);
+          $("wsDot").classList.add("offline");
+          setTimeout(connectWS, 2500);
+        };
+        ws.onmessage = (msg) => {
+          if (msg.data === "pong") return;
+          const data = JSON.parse(msg.data);
+          if (data.type === "run_state" && data.run) {
+            upsertRunSummary(data.run);
+            if (state.activeRunId === data.run.id) {
+              state.activeRun = data.run;
+              renderActiveRun();
+              if (state.activeTab === "diff") loadDiff(data.run.id).catch(showError);
+            }
+          } else if (data.type === "event" && data.event) {
+            if (state.activeRunId === data.event.run_id) {
+              state.events.push(data.event);
+              if (state.events.length > 300) state.events.shift();
+              queueStream();
+            }
+          } else if (data.type === "run_deleted") {
+            removeHistory(data.run_id);
+          } else if (data.type === "quota_update") {
+            renderQuotas(data.quotas);
+          } else if (data.type === "config_updated") {
+            state.config = data.config;
+            state.yaml = data.yaml;
+            renderRoles();
+            renderYaml();
+          }
+        };
+      }
+
+      async function api(path, opts = {}) {
+        const res = await fetch(path, {
+          headers: { "Content-Type": "application/json" },
+          ...opts,
+        });
+        if (!res.ok) {
+          const body = await res.json().catch(() => ({ detail: res.statusText }));
+          const detail = Array.isArray(body.detail)
+            ? body.detail.map((err) => err.msg).join("\n")
+            : body.detail;
+          throw new Error(detail || res.statusText);
         }
-        const efforts = state.catalog[r.model] || ["low", "medium", "high", "xhigh"];
-        return `
-          <div class="role-card">
-            <div class="role-head">
-              <span class="mono">${esc(name)}</span>
-              <span class="pill ${r.provider === 'antigravity' ? 'agy' : 'oai'}">${esc(r.provider)}</span>
-            </div>
+        return res.json();
+      }
+
+      async function loadInitial() {
+        const [health, cfgData, runsData] = await Promise.all([
+          api("/api/health"),
+          api("/api/config"),
+          api("/api/runs"),
+        ]);
+        state.catalog = cfgData.model_catalog || {};
+        state.providerModels = cfgData.provider_models || { antigravity: [], openai: ["gpt-6.3-astra"] };
+        state.config = cfgData.config;
+        state.yaml = cfgData.yaml;
+        state.runs = runsData.runs || [];
+        renderHealth(health.preflight);
+        renderRoles();
+        renderYaml();
+        renderRunList();
+        if (state.runs.length > 0) {
+          selectRun(state.runs[0].id).catch(showError);
+        }
+      }
+
+      const logo = (p) =>
+        `<img class="provider" src="/assets/${p === "openai" ? "codex" : "antigravity"}-color.svg" alt="${p === "openai" ? "Codex" : "Antigravity"}">`;
+      let health = {},
+        reports = {},
+        pool = "";
+      function renderHealth(pf) {
+        health = pf || {};
+        const zo = health.zero_overage;
+        $("healthPills").innerHTML =
+          `<svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#shield-check"/></svg> ${zo?.ok ? "Zero overage" : "Check overage"}`;
+        $("healthPills").classList.toggle("warn", !zo?.ok);
+        $("healthPills").title = [...(zo?.issues || []), "Click to recheck preflight"].join("\n");
+        renderProviders();
+      }
+      function renderProviders() {
+        $("quotaCards").innerHTML = ["antigravity", "openai"]
+          .map((p) => {
+            const ag = p === "antigravity",
+              info = health[p],
+              report = reports[p];
+            const buckets = report?.buckets || [];
+            const pools = [...new Set(buckets.map((b) => b.pool_name))];
+            if (ag && !pools.includes(pool)) pool = pools.find((x) => /gemini/i.test(x)) || pools[0];
+            const metrics = buckets
+              .filter((b) => !ag || b.pool_name === pool)
+              .sort((a, b) => Number(a.window_type === "weekly") - Number(b.window_type === "weekly"));
+            const bar = (b) => {
+              const pct = Math.min(100, Math.max(0, Number(b.remaining_pct) || 0));
+              const reset = b.reset_time ? new Date(b.reset_time).toLocaleString() : "";
+              return `<div class="metric" title="${esc(b.bucket_id)}${reset ? " · Resets " + esc(reset) : ""}">
+             <div class="row"><span>${esc({ "5h": "5-hour", weekly: "Weekly" }[b.window_type] || b.window_type)}</span><b>${b.disabled ? "Off" : b.remaining_pct == null ? "—" : pct + "%"}</b></div>
+             <div class="track"><div class="${pct < 10 ? "low" : ""}" style="width:${b.disabled ? 0 : pct}%"></div></div>
+${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></small>` : ""}</div>`;
+            };
+            return `<section class="card providerCard ${ag ? "agy" : "codex"}">
+          <div class="tools identity">${logo(p)}<div><h2>${ag ? "Antigravity" : "Codex"} <small class="version">${esc(info?.version?.match(/\d+\.\d+\.\d+/)?.[0] || "")}</small></h2>
+          <small class="status ${info?.ok ? "good" : ""}" title="${esc(info?.auth_detail || info?.detail)}">${!info ? "Checking…" : info.ok ? "Connected" : !info.installed ? "Not installed" : !info.auth_ok ? "Sign-in required" : "Check version"}</small></div></div>
+          <div class="quotaLabel">Quota remaining ${ag && pools.length > 1 ? `<select id="pool" aria-label="Antigravity quota pool">${pools.map((x) => `<option value="${esc(x)}" ${pool === x ? "selected" : ""}>${esc(x)}</option>`).join("")}</select>` : ""}</div>
+          ${report && !report.ok ? `<small class="error">${esc(report.error || "Quota unavailable")}</small>` : `<div class="metrics">${(metrics.length ? metrics : [{ window_type: "5h" }, { window_type: "weekly" }]).map(bar).join("")}</div>`}
+        </section>`;
+          })
+          .join("");
+        tickResets();
+      }
+      function tickResets() {
+        document.querySelectorAll("[data-reset]").forEach((el) => {
+          const seconds = Math.ceil((Number(el.dataset.reset) - Date.now()) / 1000);
+          const d = Math.floor(seconds / 86400),
+            h = Math.floor(seconds / 3600) % 24,
+            m = Math.floor(seconds / 60) % 60;
+          el.textContent =
+            seconds > 0
+              ? "Resets in " + (d ? d + "d " : "") + h + "h " + m + "m " + (seconds % 60) + "s"
+              : "Refresh to check reset";
+        });
+      }
+      setInterval(tickResets, 1000);
+      renderProviders();
+      async function recheckHealth() {
+        const data = await api("/api/health/recheck", { method: "POST" });
+        if (data.model_catalog) state.catalog = data.model_catalog;
+        if (data.provider_models) state.providerModels = data.provider_models;
+        renderHealth(data.preflight);
+        renderRoles();
+      }
+
+      async function refreshQuotas(force = true) {
+        $("refresh").disabled = true;
+        try {
+          renderQuotas(await api(`/api/quota?force=${force ? "true" : "false"}`));
+        } catch (e) {
+          $("updated").textContent = e.message;
+        } finally {
+          $("refresh").disabled = false;
+        }
+      }
+      function renderQuotas(quotas) {
+        reports = quotas;
+        $("updated").textContent =
+          "Updated " + new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+        renderProviders();
+      }
+
+      function renderRoles() {
+        if (!state.config) return;
+        const expanded = new Set(
+          [...document.querySelectorAll("details[open]")].map((el) => el.dataset.name),
+        );
+        const html = Object.entries(state.config.roles)
+          .map(([name, r]) => {
+            let models =
+              r.provider === "openai"
+                ? ["gpt-6.3-astra"]
+                : state.providerModels.antigravity && state.providerModels.antigravity.length
+                  ? [...state.providerModels.antigravity]
+                  : Object.keys(state.catalog).filter((m) => m !== "gpt-6.3-astra");
+            if (r.provider === "antigravity" && r.model && !models.includes(r.model)) {
+              models.unshift(r.model);
+            }
+            const efforts = state.catalog[r.model] || ["low", "medium", "high", "xhigh"];
+            return `
+          <details data-name="${esc(name)}" ${expanded.has(name) ? "open" : ""}>
+            <summary>${logo(r.provider)}<span><strong>${esc(name.replaceAll("_", " "))}</strong><small>${esc(r.model)}</small></span><em>${esc(r.effort)}</em><svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#chevron-down"/></svg></summary>
             <div class="grid-2">
               <label class="field">Provider
                 <select data-role="${esc(name)}" data-field="provider">
-                  <option value="antigravity" ${r.provider === 'antigravity' ? 'selected' : ''}>Antigravity (agy)</option>
-                  <option value="openai" ${r.provider === 'openai' ? 'selected' : ''}>OpenAI (codex)</option>
+                  <option value="antigravity" ${r.provider === "antigravity" ? "selected" : ""}>Antigravity (agy)</option>
+                  <option value="openai" ${r.provider === "openai" ? "selected" : ""}>OpenAI (codex)</option>
                 </select>
               </label>
               <label class="field">Pinned Model
                 <select data-role="${esc(name)}" data-field="model">
-                  ${models.map(m => `<option value="${esc(m)}" ${r.model === m ? 'selected' : ''}>${esc(m)}</option>`).join("")}
+                  ${models.map((m) => `<option value="${esc(m)}" ${r.model === m ? "selected" : ""}>${esc(m)}</option>`).join("")}
                 </select>
               </label>
               <label class="field">Base Effort
                 <select data-role="${esc(name)}" data-field="effort">
-                  ${efforts.map(e => `<option value="${esc(e)}" ${r.effort === e ? 'selected' : ''}>${esc(e)}</option>`).join("")}
+                  ${efforts.map((e) => `<option value="${esc(e)}" ${r.effort === e ? "selected" : ""}>${esc(e)}</option>`).join("")}
                 </select>
               </label>
               <label class="field">Sandbox
                 <select data-role="${esc(name)}" data-field="sandbox">
-                  <option value="read-only" ${r.sandbox === 'read-only' ? 'selected' : ''}>read-only</option>
-                  <option value="workspace-write" ${r.sandbox === 'workspace-write' ? 'selected' : ''}>workspace-write</option>
+                  <option value="read-only" ${r.sandbox === "read-only" ? "selected" : ""}>read-only</option>
+                  <option value="workspace-write" ${r.sandbox === "workspace-write" ? "selected" : ""}>workspace-write</option>
                 </select>
               </label>
             </div>
             <label class="field" style="margin-top:6px;">Escalation Ladder (comma-separated, same model)
-              <input type="text" value="${esc((r.escalate_to || []).join(', '))}" data-role="${esc(name)}" data-field="escalate_to" placeholder="high, xhigh" />
+              <input type="text" value="${esc((r.escalate_to || []).join(", "))}" data-role="${esc(name)}" data-field="escalate_to" placeholder="high, xhigh" />
             </label>
-          </div>
+          </details>
         `;
-      }).join("");
-      $("rolesContainer").innerHTML = html;
-    }
-
-    function onRoleChange(roleName, field, val) {
-      const r = state.config.roles[roleName];
-      if (field === "provider") {
-        r.provider = val;
-        const agyDefault = (state.providerModels.antigravity && state.providerModels.antigravity[0]) || "gemini-4-neon";
-        r.model = val === "openai" ? "gpt-6.3-astra" : agyDefault;
-        const allowed = state.catalog[r.model] || ["low", "medium", "high"];
-        if (!allowed.includes(r.effort)) r.effort = allowed[0];
-        r.escalate_to = (r.escalate_to || []).filter(x => allowed.includes(x));
-      } else if (field === "model") {
-        r.model = val;
-        const allowed = state.catalog[r.model] || ["low", "medium", "high"];
-        if (!allowed.includes(r.effort)) r.effort = allowed[0];
-        r.escalate_to = (r.escalate_to || []).filter(x => allowed.includes(x));
-      } else if (field === "escalate_to") {
-        r.escalate_to = val.split(",").map(s => s.trim()).filter(Boolean);
-      } else {
-        r[field] = val;
+          })
+          .join("");
+        $("rolesContainer").innerHTML = html;
       }
-      if (["model", "provider", "effort"].includes(field)) {
-        const levels = state.catalog[r.model] || [];
-        r.escalate_to = (r.escalate_to || []).filter(x => levels.indexOf(x) > levels.indexOf(r.effort));
+
+      function onRoleChange(roleName, field, val) {
+        const r = state.config.roles[roleName];
+        if (field === "provider") {
+          r.provider = val;
+          const agyDefault =
+            (state.providerModels.antigravity && state.providerModels.antigravity[0]) || "gemini-4-neon";
+          r.model = val === "openai" ? "gpt-6.3-astra" : agyDefault;
+          const allowed = state.catalog[r.model] || ["low", "medium", "high"];
+          if (!allowed.includes(r.effort)) r.effort = allowed[0];
+          r.escalate_to = (r.escalate_to || []).filter((x) => allowed.includes(x));
+        } else if (field === "model") {
+          r.model = val;
+          const allowed = state.catalog[r.model] || ["low", "medium", "high"];
+          if (!allowed.includes(r.effort)) r.effort = allowed[0];
+          r.escalate_to = (r.escalate_to || []).filter((x) => allowed.includes(x));
+        } else if (field === "escalate_to") {
+          r.escalate_to = val
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean);
+        } else {
+          r[field] = val;
+        }
+        if (["model", "provider", "effort"].includes(field)) {
+          const levels = state.catalog[r.model] || [];
+          r.escalate_to = (r.escalate_to || []).filter((x) => levels.indexOf(x) > levels.indexOf(r.effort));
+        }
+        renderRoles();
       }
-      renderRoles();
-    }
 
-    async function saveRoleConfig() {
-      try {
-        const data = await api("/api/config", { method: "PUT", body: JSON.stringify(state.config) });
-        state.config = data.config;
-        state.yaml = data.yaml;
-        renderYaml();
-        alert("Saved strict-pinned config to orchestrator.yaml");
-      } catch (e) {
-        alert("Config validation error: " + e.message);
+      async function saveRoleConfig() {
+        try {
+          const data = await api("/api/config", { method: "PUT", body: JSON.stringify(state.config) });
+          state.config = data.config;
+          state.yaml = data.yaml;
+          renderYaml();
+          alert("Saved strict-pinned config to orchestrator.yaml");
+        } catch (e) {
+          alert("Config validation error: " + e.message);
+        }
       }
-    }
 
-    async function loadRuns() {
-      const data = await api("/api/runs");
-      state.runs = data.runs || [];
-      renderRunList();
-    }
+      async function loadRuns() {
+        const data = await api("/api/runs");
+        state.runs = data.runs || [];
+        renderRunList();
+      }
 
-    function upsertRunSummary(run) {
-      const idx = state.runs.findIndex(r => r.id === run.id);
-      if (idx >= 0) state.runs[idx] = run;
-      else state.runs.unshift(run);
-      renderRunList();
-    }
+      function upsertRunSummary(run) {
+        const idx = state.runs.findIndex((r) => r.id === run.id);
+        if (idx >= 0) state.runs[idx] = run;
+        else state.runs.unshift(run);
+        renderRunList();
+      }
 
-    function statusPillClass(st) {
-      if (st === "SUCCEEDED") return "ok";
-      if (st === "PAUSED_QUOTA" || st === "AWAITING_APPROVAL" || st === "OVERLOAD_BACKOFF") return "warn";
-      if (st === "FAILED") return "err";
-      return "";
-    }
+      function statusPillClass(st) {
+        if (st === "SUCCEEDED") return "ok";
+        if (st === "PAUSED_QUOTA" || st === "AWAITING_APPROVAL" || st === "OVERLOAD_BACKOFF") return "warn";
+        if (st === "FAILED") return "err";
+        return "";
+      }
 
-    function renderRunList() {
-      $("runList").innerHTML = state.runs.map(r => `
-        <div class="run-item ${state.activeRunId === r.id ? 'active' : ''}" data-run="${esc(r.id)}">
+      function renderRunList() {
+        $("runList").innerHTML =
+          state.runs
+            .map(
+              (r) => `
+        <div class="historyEntry"><button class="run-item ${state.activeRunId === r.id ? "active" : ""}" data-run="${esc(r.id)}">
           <div class="run-item-top">
-            <span class="mono" style="font-weight:700;">${esc(r.id)}</span>
+            <span class="mono" style="font-weight:700;">${esc(r.display_name || r.id)}</span>
             <span class="pill ${statusPillClass(r.status)}">${esc(r.status)}</span>
           </div>
           <div class="run-goal">${esc(r.goal)}</div>
-        </div>
-      `).join("") || `<div style="color:var(--muted);font-size:12px;">No runs yet.</div>`;
-    }
-
-    async function selectRun(runId) {
-      state.activeRunId = runId;
-      state.approvalOverrides = {};
-      const data = await api(`/api/runs/${runId}`);
-      state.activeRun = data.run;
-      state.events = data.events || [];
-      renderRunList();
-      renderActiveRun();
-      renderStream();
-      renderVerifyTab();
-      if (state.activeTab === "diff") loadDiff(runId).catch(showError);
-    }
-
-    async function launchRun() {
-      try {
-        const body = {
-          repo_path: $("repoPath").value.trim() || ".",
-          goal: $("goalInput").value.trim(),
-          require_approval: $("chkApproval").checked,
-          simulate: $("chkSimulate").checked,
-          simulate_quota_pause: $("chkSimPause").checked,
-        };
-        const data = await api("/api/runs", { method: "POST", body: JSON.stringify(body) });
-        upsertRunSummary(data.run);
-        await selectRun(data.run.id);
-      } catch (e) {
-        alert("Failed to launch run: " + e.message);
+        </button>
+        <div class="historyActions" data-id="${esc(r.id)}">
+          <small>${r.simulate ? "Dry run" : "Live"}</small>
+          <button data-op="rename">${icon("pencil")}Rename</button>
+          ${["FAILED", "SUCCEEDED"].includes(r.status) ? `<button data-op="retry">${icon("rotate-cw")}Retry</button><button data-op="delete">${icon("trash-2")}Delete</button>` : ""}
+        </div></div>
+      `,
+            )
+            .join("") ||
+          `<div class="empty"><svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#inbox"/></svg> No runs yet</div>`;
       }
-    }
 
-    async function approveRun() {
-      if (!state.activeRun) return;
-      const approved_commands = state.activeRun.simulate ? [] :
-        state.activeRun.steps.filter(s => s.status === "AWAITING_APPROVAL" && s.verify_cmd).map(s => s.verify_cmd);
-      for (const cmd of approved_commands) {
-        if (!confirm(`Allow ${cmd} on this computer, including retries? This runs repository code outside the worker sandbox. Approve only for a trusted repository.`)) return;
+      async function selectRun(runId) {
+        focusStep = null;
+        state.activeRunId = runId;
+        state.approvalOverrides = {};
+        const data = await api(`/api/runs/${runId}`);
+        if (state.activeRunId !== runId) return;
+        state.activeRun = data.run;
+        state.events = data.events || [];
+        renderRunList();
+        renderActiveRun();
+        renderStream();
+        renderVerifyTab();
+        if (state.activeTab === "diff") loadDiff(runId).catch(showError);
       }
-      await api(`/api/runs/${state.activeRun.id}/approve`, {
-        method: "POST",
-        body: JSON.stringify({ effort_overrides: state.approvalOverrides, approved_commands }),
-      });
-    }
 
-    async function resumeRun() {
-      if (!state.activeRun) return;
-      await api(`/api/runs/${state.activeRun.id}/resume`, { method: "POST" });
-    }
-
-    async function cancelRun() {
-      if (!state.activeRun) return;
-      await api(`/api/runs/${state.activeRun.id}/cancel`, { method: "POST" });
-    }
-
-    async function mergeRun() {
-      if (!state.activeRun) return;
-      try {
-        const res = await api(`/api/runs/${state.activeRun.id}/merge`, { method: "POST" });
-        alert(res.message);
-      } catch (e) {
-        alert("Merge failed: " + e.message);
+      async function launchRun() {
+        if (!$("goalInput").value.trim()) return $("goalInput").focus();
+        try {
+          const body = {
+            repo_path: $("repoPath").value.trim() || ".",
+            goal: $("goalInput").value.trim(),
+            require_approval: $("chkApproval").checked,
+            simulate: $("chkSimulate").checked,
+            simulate_quota_pause: $("chkSimPause").checked,
+          };
+          const data = await api("/api/runs", { method: "POST", body: JSON.stringify(body) });
+          upsertRunSummary(data.run);
+          await selectRun(data.run.id);
+        } catch (e) {
+          alert("Failed to launch run: " + e.message);
+        }
       }
-    }
 
-    function renderActiveRun() {
-      const r = state.activeRun;
-      if (!r) return;
-      $("activeRunTitle").innerHTML = `${esc(r.id)} &mdash; <span style="color:var(--text);text-transform:none;letter-spacing:0;">${esc(r.goal)}</span>`;
+      async function approveRun() {
+        if (!state.activeRun) return;
+        const approved_commands = state.activeRun.simulate
+          ? []
+          : state.activeRun.steps
+              .filter((s) => s.status === "AWAITING_APPROVAL" && s.verify_cmd)
+              .map((s) => s.verify_cmd);
+        for (const cmd of approved_commands) {
+          if (
+            !confirm(
+              `Allow ${cmd} on this computer, including retries? This runs repository code outside the worker sandbox. Approve only for a trusted repository.`,
+            )
+          )
+            return;
+        }
+        await api(`/api/runs/${state.activeRun.id}/approve`, {
+          method: "POST",
+          body: JSON.stringify({ effort_overrides: state.approvalOverrides, approved_commands }),
+        });
+      }
 
-      const actions = [];
-      if (r.status === "AWAITING_APPROVAL") {
-        actions.push(`<button class="sm ok" data-action="approveRun">Approve &amp; Execute Plan</button>`);
+      async function resumeRun() {
+        if (!state.activeRun) return;
+        await api(`/api/runs/${state.activeRun.id}/resume`, { method: "POST" });
       }
-      if (["PAUSED_QUOTA","RECOVERED"].includes(r.status)) {
-        actions.push(`<button class="sm warn" data-action="resumeRun">Verify Quota &amp; Resume</button>`);
-      }
-      if (r.status === "SUCCEEDED") {
-        actions.push(`<button class="sm ok" data-action="mergeRun">Merge Branch</button>`);
-      }
-      if (!["SUCCEEDED", "FAILED"].includes(r.status)) {
-        actions.push(`<button class="sm err" data-action="cancelRun">Cancel</button>`);
-      }
-      $("activeRunActions").innerHTML = actions.join("");
 
-      $("activeRunMeta").innerHTML = `
+      async function cancelRun() {
+        if (!state.activeRun) return;
+        await api(`/api/runs/${state.activeRun.id}/cancel`, { method: "POST" });
+      }
+
+      async function mergeRun() {
+        if (!state.activeRun) return;
+        try {
+          const res = await api(`/api/runs/${state.activeRun.id}/merge`, { method: "POST" });
+          alert(res.message);
+        } catch (e) {
+          alert("Merge failed: " + e.message);
+        }
+      }
+
+      function renderActiveRun() {
+        const r = state.activeRun;
+        if (!r) return;
+        $("activeRunTitle").innerHTML =
+          `${esc(r.display_name || r.id)} &mdash; <span style="color:var(--text);text-transform:none;letter-spacing:0;">${esc(r.goal)}</span>`;
+
+        const actions = [];
+        if (r.status === "AWAITING_APPROVAL") {
+          actions.push(`<button class="sm ok" data-action="approveRun">Approve &amp; Execute Plan</button>`);
+        }
+        if (["PAUSED_QUOTA", "RECOVERED"].includes(r.status)) {
+          actions.push(`<button class="sm warn" data-action="resumeRun">Verify Quota &amp; Resume</button>`);
+        }
+        if (r.status === "SUCCEEDED") {
+          actions.push(`<button class="sm ok" data-action="mergeRun">Merge Branch</button>`);
+        }
+        if (!["SUCCEEDED", "FAILED"].includes(r.status)) {
+          actions.push(`<button class="sm err" data-action="cancelRun">Cancel</button>`);
+        }
+        $("activeRunActions").innerHTML = actions.join("");
+
+        $("activeRunMeta").innerHTML = `
         <span class="pill ${statusPillClass(r.status)}">${esc(r.status)}</span>
-        ${r.simulate ? '<span class="pill">DRY-RUN</span>' : ''}
-        ${r.branch_name ? `<span class="pill mono">branch: ${esc(r.branch_name)}</span>` : ''}
-        ${r.worktree_path ? `<span class="pill mono">worktree: ${esc(r.worktree_path)}</span>` : ''}
-        ${r.wip_commit_sha ? `<span class="pill mono">WIP: ${esc(r.wip_commit_sha.slice(0, 8))}</span>` : ''}
+        ${r.simulate ? '<span class="pill">DRY-RUN</span>' : ""}
+        ${r.branch_name ? `<span class="pill mono">branch: ${esc(r.branch_name)}</span>` : ""}
+        ${r.worktree_path ? `<span class="pill mono">worktree: ${esc(r.worktree_path)}</span>` : ""}
+        ${r.wip_commit_sha ? `<span class="pill mono">WIP: ${esc(r.wip_commit_sha.slice(0, 8))}</span>` : ""}
       `;
 
-      const steps = r.steps || [];
-      if (!steps.length) {
-        $("dagGrid").innerHTML = `<div style="color:var(--muted);">${r.error ? 'Error: ' + esc(r.error) : 'Waiting for planner output...'}</div>`;
-      } else {
-        $("dagGrid").innerHTML = steps.map(s => {
-          const u = s.token_usage || {};
-          const cachePill = (u.cache_read_tokens > 0)
-            ? `<span class="pill ok">cache ${u.cache_hit_pct}% (${u.cache_read_tokens.toLocaleString()} tok)</span>`
-            : "";
-          const allowedEff = state.catalog[s.model] || ["low", "medium", "high", "xhigh"];
-          const effortControl = s.status === "AWAITING_APPROVAL"
-            ? `<select class="mono" data-task="${esc(s.task_id)}">
-                ${allowedEff.map(e => `<option value="${esc(e)}" ${(state.approvalOverrides[s.task_id] || s.effort) === e ? 'selected' : ''}>effort=${esc(e)}</option>`).join("")}
+        const steps = r.steps || [];
+        renderGraph(steps);
+        renderUsage(steps, r.simulate);
+        if (!steps.length) {
+          $("dagGrid").innerHTML =
+            `<div style="color:var(--muted);">${r.error ? "Error: " + esc(r.error) : "Waiting for planner output..."}</div>`;
+        } else {
+          $("dagGrid").innerHTML = steps
+            .filter((s) => !focusStep || s.task_id === focusStep)
+            .map((s) => {
+              const u = s.token_usage || {};
+              const cachePill =
+                u.total_tokens > 0
+                  ? `<span class="pill ok">${u.total_tokens.toLocaleString()} tokens · ${cacheRate(s)} cached</span>`
+                  : "";
+              const allowedEff = state.catalog[s.model] || ["low", "medium", "high", "xhigh"];
+              const effortControl =
+                s.status === "AWAITING_APPROVAL"
+                  ? `<select class="mono" data-task="${esc(s.task_id)}">
+                ${allowedEff.map((e) => `<option value="${esc(e)}" ${(state.approvalOverrides[s.task_id] || s.effort) === e ? "selected" : ""}>effort=${esc(e)}</option>`).join("")}
                </select>`
-            : `<span class="pill mono">effort=${esc(s.effort)}</span>`;
+                  : `<span class="pill mono">effort=${esc(s.effort)}</span>`;
 
-          const pauseBox = s.status === "PAUSED_QUOTA"
-            ? `<div class="pause-banner"><strong>PAUSED_QUOTA</strong> &mdash; ${esc(s.pause_reason || 'Waiting for reset')}<br/><span class="mono">wake_at: ${esc(s.wake_at || 'manual')}</span></div>`
-            : (s.pause_reason ? `<div style="color:var(--err);font-size:11.5px;">${esc(s.pause_reason)}</div>` : "");
+              const pauseBox =
+                s.status === "PAUSED_QUOTA"
+                  ? `<div class="pause-banner"><strong>PAUSED_QUOTA</strong> &mdash; ${esc(s.pause_reason || "Waiting for reset")}<br/><span class="mono">wake_at: ${esc(s.wake_at || "manual")}</span></div>`
+                  : s.pause_reason
+                    ? `<div style="color:var(--err);font-size:11.5px;">${esc(s.pause_reason)}</div>`
+                    : "";
 
-          return `
+              return `
             <div class="step-card ${esc(s.status)}">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
                 <strong><span class="mono">${esc(s.task_id)}</span> ${esc(s.title)}</strong>
                 <span class="pill ${statusPillClass(s.status)}">${esc(s.status)}</span>
               </div>
               <div class="meta-line">
-                <span class="pill ${s.provider === 'antigravity' ? 'agy' : 'oai'}">${esc(s.provider)} | ${esc(s.model)}</span>
+                <span class="pill ${s.provider === "antigravity" ? "agy" : "oai"}">${logo(s.provider)} ${esc(s.model)}</span>
                 ${effortControl}
                 <span class="pill mono">${esc(s.sandbox)}</span>
-                ${s.attempt > 0 ? `<span class="pill mono">attempt ${s.attempt}</span>` : ''}
+                ${s.attempt > 0 ? `<span class="pill mono">attempt ${s.attempt}</span>` : ""}
                 ${cachePill}
               </div>
               <div style="font-size:12px;color:var(--muted);">${esc(s.goal)}</div>
-              ${s.verify_cmd ? `<div class="mono" style="font-size:11px;color:#93c5fd;">verify: ${esc(s.verify_cmd)}</div>` : ''}
+              ${s.verify_cmd ? `<div class="mono" style="font-size:11px;color:var(--accent);">verify: ${esc(s.verify_cmd)}</div>` : ""}
               ${pauseBox}
             </div>
           `;
-        }).join("");
+            })
+            .join("");
+        }
+        renderVerifyTab();
       }
-      renderVerifyTab();
-    }
 
-    function renderStream() {
-      const box = $("tab-stream");
-      box.innerHTML = state.events.map(ev => {
-        const ts = (ev.created_at || "").slice(11, 19);
-        return `<div class="ev-line"><span class="ev-ts">[${esc(ts)}]</span><span class="ev-kind">${esc(ev.kind)}</span><span>${esc(JSON.stringify(ev.payload))}</span></div>`;
-      }).join("") || "No events yet.";
-      box.scrollTop = box.scrollHeight;
-    }
-
-    function renderVerifyTab() {
-      const r = state.activeRun;
-      if (!r || !(r.steps || []).length) {
-        $("tab-verify").textContent = "No verification output yet.";
-        return;
+      const icon = (name) =>
+        `<svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#${name}"/></svg>`;
+      const initialGrid = $("dagGrid").innerHTML;
+      let focusStep = null;
+      function removeHistory(id) {
+        state.runs = state.runs.filter((r) => r.id !== id);
+        if (state.activeRunId === id) {
+          state.activeRunId = state.activeRun = null;
+          state.events = [];
+          state.approvalOverrides = {};
+          focusStep = null;
+          for (const key of ["activeRunTitle", "activeRunActions", "activeRunMeta", "graph"])
+            $(key).replaceChildren();
+          $("dagGrid").innerHTML = initialGrid;
+          $("tab-diff").textContent = "No changes yet.";
+          $("tab-usage").textContent = "No usage yet.";
+          renderStream();
+          renderVerifyTab();
+        }
+        renderRunList();
       }
-      $("tab-verify").textContent = r.steps.map(s => {
-        return [
-          `=== ${s.task_id}: ${s.title} (${s.provider} | ${s.model} @ ${s.effort}) [${s.status}] ===`,
-          s.output_text ? `Agent Output:
-${s.output_text}` : "",
-          s.verify_output ? `Verification Gate:
-${s.verify_output}` : "",
-        ].filter(Boolean).join("\n\n");
-      }).join("\n\n------------------------------------------------------------\n\n");
-    }
 
-    async function loadDiff(runId) {
-      const data = await api(`/api/runs/${runId}/diff`);
-      const lines = (data.diff || "").split("\n").map(line => {
-        if (line.startsWith("+") && !line.startsWith("+++")) return `<div class="diff-add">${esc(line)}</div>`;
-        if (line.startsWith("-") && !line.startsWith("---")) return `<div class="diff-del">${esc(line)}</div>`;
-        if (line.startsWith("@@") || line.startsWith("diff --git")) return `<div class="diff-hunk">${esc(line)}</div>`;
-        return `<div>${esc(line)}</div>`;
-      }).join("");
-      $("tab-diff").innerHTML = `<div style="color:var(--muted);margin-bottom:8px;">${esc(data.stat || 'No diff yet.')}</div>${lines}`;
-    }
-
-    function renderYaml() {
-      $("tab-yaml").textContent = state.yaml || "";
-    }
-
-    function switchTab(tab) {
-      state.activeTab = tab;
-      document.querySelectorAll(".tab").forEach(btn => btn.classList.toggle("active", btn.dataset.tab === tab));
-      ["stream", "diff", "verify", "yaml"].forEach(t => {
-        $("tab-" + t).style.display = t === tab ? "block" : "none";
+      $("runList").addEventListener("click", async (e) => {
+        const btn = e.target.closest("[data-op]");
+        if (!btn) return;
+        const id = btn.parentElement.dataset.id;
+        const r = state.runs.find((x) => x.id === id);
+        const url = "/api/runs/" + encodeURIComponent(id);
+        try {
+          if (btn.dataset.op === "rename") {
+            const name = prompt("Run name", r.display_name || r.goal.slice(0, 100))?.trim();
+            if (!name) return;
+            const { run } = await api(url, { method: "PATCH", body: JSON.stringify({ name }) });
+            upsertRunSummary(run);
+            if (state.activeRunId === id) {
+              state.activeRun = run;
+              renderActiveRun();
+            }
+          } else if (btn.dataset.op === "delete") {
+            if (
+              !confirm(
+                "Delete history and events for " +
+                  (r.display_name || id) +
+                  "? Git branches and worktrees will remain.",
+              )
+            )
+              return;
+            await api(url, { method: "DELETE" });
+            removeHistory(id);
+          } else {
+            const mode = r.simulate ? "dry run" : "LIVE run using subscription quota";
+            if (!confirm(`Start a new ${mode} with current role settings?\n${r.repo_path}\n${r.goal}`))
+              return;
+            const { run } = await api("/api/runs", {
+              method: "POST",
+              body: JSON.stringify({
+                goal: r.goal,
+                repo_path: r.repo_path,
+                simulate: r.simulate,
+                require_approval: r.require_approval,
+              }),
+            });
+            upsertRunSummary(run);
+            await selectRun(run.id);
+          }
+        } catch (err) {
+          showError(err);
+        }
       });
-      if (tab === "diff" && state.activeRunId) loadDiff(state.activeRunId).catch(showError);
-    }
 
-    function showError(error) { alert(error.message || String(error)); }
-    const actions = {refreshQuotas, recheckHealth, saveRoleConfig, loadRuns, launchRun, approveRun, resumeRun, mergeRun, cancelRun};
-    document.addEventListener("change", ({target}) => {
-      const {role, field, task} = target.dataset;
-      if (role) onRoleChange(role, field, target.value);
-      if (task) state.approvalOverrides[task] = target.value;
-    });
-    document.addEventListener("click", async ({target}) => {
-      const control = target.closest("[data-action],[data-tab],[data-run]");
-      if (!control) return;
-      const {action, tab, run} = control.dataset;
-      try {
-        if (tab) switchTab(tab);
-        else if (run) await selectRun(run);
-        else if (Object.hasOwn(actions, action)) await actions[action]();
-      } catch (error) { showError(error); }
-    });
-    connectWS();
-    loadInitial().catch(showError);
-  </script>
-</body>
+      function expandMonitor() {
+        const expanded = $("activeRunCard").classList.toggle("expanded");
+        document.body.classList.toggle("monitorOpen", expanded);
+        const button = $("expandRun");
+        button.innerHTML = icon(expanded ? "minimize" : "maximize");
+        button.title = expanded ? "Exit fullscreen" : "Expand monitor";
+        button.setAttribute("aria-label", button.title);
+        document
+          .querySelectorAll("header,.heading,#quotaCards,aside,.composer")
+          .forEach((el) => (el.inert = expanded));
+        $("activeRunCard").scrollTop = 0;
+        button.focus({ preventScroll: true });
+      }
+      $("expandRun").onclick = expandMonitor;
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && document.body.classList.contains("monitorOpen")) expandMonitor();
+      });
+
+      function renderGraph(steps) {
+        const graph = $("graph");
+        if (!steps.length) {
+          graph.replaceChildren();
+          return;
+        }
+        const scroll = graph.querySelector(".graphScroll")?.scrollLeft || 0;
+        const positions = new Map(),
+          columns = [];
+        // Resolve layers from dependencies, even when the plan arrives out of order.
+        for (let pass = 0; pass < steps.length; pass++) {
+          for (const s of steps) {
+            if (positions.has(s.task_id) || !s.depends_on.every((id) => positions.has(id))) continue;
+            const level = Math.max(0, ...s.depends_on.map((id) => positions.get(id).level + 1));
+            const column = (columns[level] ||= []);
+            positions.set(s.task_id, { level, row: column.length });
+            column.push(s);
+          }
+        }
+        if (positions.size !== steps.length) {
+          graph.textContent = "Invalid task dependencies";
+          return;
+        }
+        const rows = Math.max(...columns.map((c) => c.length));
+        const width = columns.length * 204 - 36,
+          height = rows * 94 + 18;
+        const done = steps.filter((s) => s.status === "SUCCEEDED").length;
+        let edges = "",
+          nodes = "";
+        for (const s of steps) {
+          const pos = positions.get(s.task_id);
+          pos.x = pos.level * 204;
+          pos.y = 19 + 94 * (pos.row + (rows - columns[pos.level].length) / 2);
+        }
+        for (const s of steps) {
+          const { x, y } = positions.get(s.task_id);
+          for (const id of s.depends_on) {
+            const from = positions.get(id),
+              a = from.x + 168,
+              b = from.y + 38,
+              end = y + 38;
+            const path =
+              x - a > 36
+                ? `M${a} ${b} h14 V7 H${x - 16} V${end} H${x}`
+                : `M${a} ${b} C${a + 23} ${b} ${x - 23} ${end} ${x} ${end}`;
+            edges += `<path class="${focusStep === id || focusStep === s.task_id ? "linked" : ""}" d="${path}" marker-end="url(#arrow)"/>`;
+          }
+          const label = s.status.replaceAll("_", " ").toLowerCase();
+          nodes += `<button class="node ${esc(s.status)}" style="left:${x}px;top:${y}px" data-node="${esc(s.task_id)}" aria-pressed="${focusStep === s.task_id}" title="${esc(s.title)} · Depends on: ${esc(s.depends_on.join(", ") || "none")}">
+   <span>${logo(s.provider)}${esc(s.task_id)} · ${esc(s.role.replaceAll("_", " "))}</span><strong>${esc(s.title)}</strong><small>${esc(label)}</small></button>`;
+        }
+        graph.innerHTML = `<div class="row"><b>Task graph</b><progress max="${steps.length}" value="${done}"></progress><small>${done} / ${steps.length} complete</small><button class="icon" data-node="">All tasks</button></div>
+ <div class="graphScroll"><div class="plot" style="width:${width}px;height:${height}px"><svg width="${width}" height="${height}"><defs><marker id="arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><polygon points="0,0 6,3 0,6" fill="var(--muted)"/></marker></defs>${edges}</svg>${nodes}</div></div>`;
+        graph.querySelector(".graphScroll").scrollLeft = scroll;
+      }
+      $("graph").onclick = (e) => {
+        const el = e.target.closest("[data-node]");
+        if (!el) return;
+        focusStep = el.dataset.node === focusStep ? null : el.dataset.node || null;
+        renderActiveRun();
+        $("graph")
+          .querySelector(focusStep ? "[aria-pressed=true]" : "button[data-node]")
+          ?.focus({ preventScroll: true });
+      };
+
+      function cacheRate(step) {
+        const u = step.token_usage || {},
+          cached = u.cache_read_tokens || 0;
+        const total =
+          (u.input_tokens || 0) + (step.provider === "openai" && !state.activeRun.simulate ? 0 : cached);
+        return total ? ((100 * cached) / total).toFixed(1) + "%" : "—";
+      }
+      function renderUsage(steps, simulated) {
+        const fmt = (n) => (n || 0).toLocaleString();
+        $("tab-usage").innerHTML =
+          `<div class="row"><b>${simulated ? "Simulated usage" : "Agent usage"}</b><strong>${fmt(steps.reduce((n, s) => n + (s.token_usage?.total_tokens || 0), 0))} total tokens</strong></div>
+ <table><thead><tr><th>Agent</th><th>Input</th><th>Output</th><th>Cached</th><th>Cache hit</th><th>Total</th></tr></thead><tbody>${steps
+   .map((s) => {
+     const u = s.token_usage || {};
+     return `<tr><td>${logo(s.provider)} ${esc(s.task_id)} · ${esc(s.role.replaceAll("_", " "))}<small>${esc(s.model)}</small></td><td>${fmt(u.input_tokens)}</td><td>${fmt(u.output_tokens)}</td><td>${fmt(u.cache_read_tokens)}</td><td>${cacheRate(s)}</td><td>${fmt(u.total_tokens)}</td></tr>`;
+   })
+   .join(
+     "",
+   )}</tbody></table><small>Totals use reported input and output across attempts. Cache hits show the share of input served from cache.</small>`;
+      }
+
+      function eventMessage(ev) {
+        const p = ev.payload || {};
+        switch (ev.kind) {
+          case "worktree_ready":
+            return "Workspace ready · " + p.worktree_path;
+          case "worker_init":
+            return (
+              (p.engine === "openai" ? "Codex" : "Antigravity") +
+              " connected" +
+              (p.model ? " · " + p.model : "")
+            );
+          case "plan_generated":
+            return p.summary + "\n" + (p.tasks || []).map((t) => "  " + t.id + "  " + t.title).join("\n");
+          case "step_dispatched":
+            return "Starting " + p.task_id + " · " + p.model + " / " + p.effort + " · attempt " + p.attempt;
+          case "step_update":
+            return p.text_delta || [p.tool_name || p.step_type, p.state].filter(Boolean).join(" · ");
+          case "item_event":
+            return (
+              p.text ||
+              [p.command || p.item_type, p.status, p.exit_code != null ? "exit " + p.exit_code : ""]
+                .filter(Boolean)
+                .join(" · ")
+            );
+          case "verification_result":
+            return (
+              (p.passed ? "Passed" : "Failed") + " · " + (p.verify_cmd || "Verification") + "\n" + p.output
+            );
+          case "paused_quota":
+            return (p.reason || "Quota unavailable") + " · next check " + p.wake_at;
+          case "effort_escalated":
+            return "Retrying at " + p.to_effort + " effort";
+          case "turn_completed":
+            return "Turn complete · " + (p.usage?.total_tokens || 0) + " tokens";
+          default:
+            return [ev.kind.replaceAll("_", " "), p.error || p.message || p.branch]
+              .filter(Boolean)
+              .join(" · ");
+        }
+      }
+      let frame;
+      function queueStream() {
+        if (!frame)
+          frame = requestAnimationFrame(() => {
+            frame = null;
+            if (state.activeTab === "stream") renderStream();
+          });
+      }
+      function renderStream() {
+        const box = $("tab-stream");
+        const follow =
+          box.dataset.run !== state.activeRunId || box.scrollHeight - box.clientHeight - box.scrollTop < 40;
+        box.dataset.run = state.activeRunId;
+        box.innerHTML =
+          state.events
+            .map((ev) => {
+              const msg = eventMessage(ev);
+              const tone =
+                ev.payload?.error || ev.payload?.passed === false
+                  ? "diff-del"
+                  : ev.payload?.passed
+                    ? "diff-add"
+                    : "";
+              return `<div class="ev-line"><span class="ev-ts">${esc((ev.created_at || "").slice(11, 19))}</span><span class="ev-kind">${esc(ev.step_id?.split(":").pop() || "run")}</span><span class="${tone}">${esc(msg)}</span></div>`;
+            })
+            .join("") || "Waiting for events…";
+        if (follow) box.scrollTop = box.scrollHeight;
+      }
+
+      function renderVerifyTab() {
+        const r = state.activeRun;
+        if (!r || !(r.steps || []).length) {
+          $("tab-verify").textContent = "No verification output yet.";
+          return;
+        }
+        $("tab-verify").textContent = r.steps
+          .map((s) => {
+            return [
+              `=== ${s.task_id}: ${s.title} (${s.provider} | ${s.model} @ ${s.effort}) [${s.status}] ===`,
+              s.output_text
+                ? `Agent Output:
+${s.output_text}`
+                : "",
+              s.verify_output
+                ? `Verification Gate:
+${s.verify_output}`
+                : "",
+            ]
+              .filter(Boolean)
+              .join("\n\n");
+          })
+          .join("\n\n------------------------------------------------------------\n\n");
+      }
+
+      async function loadDiff(runId) {
+        const data = await api(`/api/runs/${runId}/diff`);
+        if (runId !== state.activeRunId) return;
+        const lines = (data.diff || "")
+          .split("\n")
+          .map((line) => {
+            if (line.startsWith("+") && !line.startsWith("+++"))
+              return `<div class="diff-add">${esc(line)}</div>`;
+            if (line.startsWith("-") && !line.startsWith("---"))
+              return `<div class="diff-del">${esc(line)}</div>`;
+            if (line.startsWith("@@") || line.startsWith("diff --git"))
+              return `<div class="diff-hunk">${esc(line)}</div>`;
+            return `<div>${esc(line)}</div>`;
+          })
+          .join("");
+        $("tab-diff").innerHTML =
+          `<div style="color:var(--muted);margin-bottom:8px;">${esc(data.stat || "No diff yet.")}</div>${lines}`;
+      }
+
+      function renderYaml() {
+        $("tab-yaml").textContent = state.yaml || "";
+      }
+
+      function switchTab(tab) {
+        state.activeTab = tab;
+        document
+          .querySelectorAll(".tab")
+          .forEach((btn) => btn.classList.toggle("active", btn.dataset.tab === tab));
+        ["stream", "usage", "diff", "verify", "yaml"].forEach((t) => {
+          $("tab-" + t).style.display = t === tab ? "block" : "none";
+        });
+        if (tab === "stream") renderStream();
+        if (tab === "diff" && state.activeRunId) loadDiff(state.activeRunId).catch(showError);
+      }
+
+      function showError(error) {
+        alert(error.message || String(error));
+      }
+      const actions = {
+        refreshQuotas,
+        recheckHealth,
+        saveRoleConfig,
+        loadRuns,
+        launchRun,
+        approveRun,
+        resumeRun,
+        mergeRun,
+        cancelRun,
+      };
+      document.addEventListener("change", ({ target }) => {
+        const { role, field, task } = target.dataset;
+        if (role) onRoleChange(role, field, target.value);
+        if (task) state.approvalOverrides[task] = target.value;
+      });
+      document.addEventListener("click", async ({ target }) => {
+        const control = target.closest("[data-action],[data-tab],[data-run]");
+        if (!control) return;
+        const { action, tab, run } = control.dataset;
+        try {
+          if (tab) switchTab(tab);
+          else if (run) await selectRun(run);
+          else if (Object.hasOwn(actions, action)) await actions[action]();
+        } catch (error) {
+          showError(error);
+        }
+      });
+      document.addEventListener("change", ({ target }) => {
+        if (target.id === "pool") {
+          pool = target.value;
+          renderProviders();
+        }
+        if (target.id === "chkSimulate") {
+          $("pauseOption").hidden = !target.checked;
+          if (!target.checked) $("chkSimPause").checked = false;
+        }
+      });
+      refreshQuotas(false);
+      connectWS();
+      loadInitial().catch(showError);
+    </script>
+  </body>
 </html>

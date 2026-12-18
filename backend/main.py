@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 import verify_env
@@ -105,6 +107,7 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Orchestrator Studio (Local Cross-Subscription)", lifespan=lifespan)
+app.mount("/assets", StaticFiles(directory=Path(__file__).resolve().parents[1] / "ui" / "assets"), name="assets")
 
 
 def allowed_headers(headers, *, websocket=False):
@@ -141,6 +144,38 @@ class ApproveRunRequest(BaseModel):
 async def serve_ui():
     ui_file = get_project_root() / "ui" / "index.html"
     return HTMLResponse(ui_file.read_text(encoding="utf-8"))
+
+
+class BrowseRequest(BaseModel):
+    path: str = "."
+
+
+@app.post("/api/folders")
+def browse_folders(req: BrowseRequest, request: Request):
+    """List immediate directories only, on the machine running Studio."""
+    origin = request.headers.get("origin", "").lower()
+    if origin != "http://" + request.headers["host"].lower():
+        raise HTTPException(403, "Open the folder picker from Studio.")
+    try:
+        current = Path(req.path).expanduser().resolve(strict=True)
+        folders = []
+        for entry in current.iterdir():
+            try:
+                if entry.is_dir():
+                    folders.append({"name": entry.name, "path": str(entry)})
+            except OSError:
+                continue
+        return JSONResponse(
+            {
+                "path": str(current),
+                "parent": str(current.parent) if current.parent != current else None,
+                "repository": (current / ".git").exists(),
+                "folders": sorted(folders, key=lambda item: item["name"].casefold()),
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise HTTPException(400, "Cannot open this folder. Check the path and permissions.") from exc
 
 
 @app.get("/api/health")
@@ -224,7 +259,7 @@ async def create_run(req: LaunchRunRequest):
     if not req.goal.strip():
         raise HTTPException(status_code=400, detail="Goal must not be empty.")
     run = await engine.launch_run(
-        repo_path=req.repo_path,
+        repo_path=str(Path(req.repo_path).expanduser()) if req.repo_path.startswith("~/") else req.repo_path,
         goal=req.goal.strip(),
         simulate=req.simulate,
         require_approval=req.require_approval,
@@ -240,6 +275,32 @@ async def get_run(run_id: str):
         raise HTTPException(status_code=404, detail="Run not found")
     events = db.list_events(run_id, limit=300)
     return {"run": run, "events": events}
+
+
+class RenameRequest(BaseModel):
+    name: str
+
+
+@app.patch("/api/runs/{run_id}")
+async def rename_run(run_id: str, req: RenameRequest):
+    name = req.name.strip()
+    if not name or len(name) > 100:
+        raise HTTPException(400, "Enter a name of 1 to 100 characters.")
+    if not db.get_run(run_id):
+        raise HTTPException(404, "Run not found")
+    db.update_run(run_id, display_name=name)
+    await engine.broadcast_run_state(run_id)
+    return {"run": db.get_run(run_id)}
+
+
+@app.delete("/api/runs/{run_id}")
+async def delete_run(run_id: str):
+    if not db.get_run(run_id):
+        raise HTTPException(404, "Run not found")
+    if not db.delete_history(run_id):
+        raise HTTPException(409, "Finish or cancel the run before deleting its history.")
+    await ws_hub.broadcast({"type": "run_deleted", "run_id": run_id})
+    return {"ok": True}
 
 
 @app.post("/api/runs/{run_id}/approve")

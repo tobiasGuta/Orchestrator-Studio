@@ -250,7 +250,8 @@ def test_peer_worktree_checkpoint_and_tamper_detection(tmp_path: pathlib.Path):
     asyncio.run(_run())
 
 
-def test_fastapi_loopback_security_and_config_endpoint(tmp_path, monkeypatch):
+@pytest.fixture
+def isolated_client(tmp_path, monkeypatch):
     import backend.config as config
     import shutil
 
@@ -263,7 +264,31 @@ def test_fastapi_loopback_security_and_config_endpoint(tmp_path, monkeypatch):
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    client = TestClient(module.app)
+    module.app.state.test_db = module.db
+    yield TestClient(module.app)
+    module.db.close()
+
+
+def test_folder_browser(tmp_path, isolated_client):
+    headers = {"host": "localhost:8765", "origin": "http://localhost:8765"}
+    repo = tmp_path / "Sample repo"
+    repo.mkdir()
+    (repo / ".git").write_text("gitdir: ../metadata")
+    (repo / "private.txt").write_text("not a directory")
+    path = {"path": str(repo)}
+    assert isolated_client.post("/api/folders", headers={"host": headers["host"]}, json=path).status_code == 403
+    result = isolated_client.post("/api/folders", headers=headers, json=path)
+    assert result.status_code == 200
+    assert result.json() == {"path": str(repo), "parent": str(tmp_path), "repository": True, "folders": []}
+    listing = isolated_client.post("/api/folders", headers=headers, json={"path": str(tmp_path)}).json()
+    assert not listing["repository"]
+    assert {"name": repo.name, "path": str(repo)} in listing["folders"]
+    missing = {"path": str(tmp_path / "missing")}
+    assert isolated_client.post("/api/folders", headers=headers, json=missing).status_code == 400
+
+
+def test_fastapi_loopback_security_and_config_endpoint(isolated_client):
+    client = isolated_client
     r_ok = client.get("/api/config", headers={"host": "127.0.0.1:8765"})
     assert r_ok.status_code == 200
     assert r_ok.json()["config"]["policy"]["allow_model_fallback"] is False
@@ -297,4 +322,45 @@ def test_fastapi_loopback_security_and_config_endpoint(tmp_path, monkeypatch):
             pass
     with client.websocket_connect("/ws", headers={"host": host, "origin": origin}) as ws:
         assert ws.receive_json()["type"] == "hello"
-    module.db.close()
+
+
+def test_history_actions(isolated_client, tmp_path):
+    client = isolated_client
+    client.headers["host"] = "localhost:8765"
+    db = client.app.state.test_db
+    repo = tmp_path / "worktree"
+    repo.mkdir()
+    marker = repo / "keep.txt"
+    marker.write_text("unchanged")
+    db.create_run("sample", str(repo), "Original goal", True, True)
+    db.update_run("sample", status="RUNNING", worktree_path=str(repo))
+    db.record_event("sample", "example", {})
+    url = "/api/runs/sample"
+    assert client.delete(url).status_code == 409
+    assert client.patch(url, json={"name": " "}).status_code == 400
+    result = client.patch(url, json={"name": "First draft"}).json()["run"]
+    assert result["display_name"] == "First draft"
+    assert result["goal"] == "Original goal"
+    db.update_run("sample", status="SUCCEEDED")
+    assert client.delete(url).status_code == 200
+    assert client.get(url).status_code == 404
+    assert not db.list_events("sample")
+    assert marker.read_text() == "unchanged"
+
+
+def test_history_migration(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "old.sqlite"
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE runs (id TEXT PRIMARY KEY, goal TEXT, simulate INTEGER, require_approval INTEGER)")
+        conn.execute("INSERT INTO runs VALUES ('existing', 'Keep this', 1, 1)")
+    conn.close()
+    for _ in range(2):
+        db = StateDB(path)
+        try:
+            previous = db.get_run("existing")
+            assert previous["display_name"] is None
+            assert previous["goal"] == "Keep this"
+        finally:
+            db.close()

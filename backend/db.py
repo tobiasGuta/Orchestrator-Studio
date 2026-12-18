@@ -189,6 +189,16 @@ class StateDB:
                 """
             )
 
+        with self.tx() as conn:
+            if not any(row["name"] == "display_name" for row in conn.execute("PRAGMA table_info(runs)")):
+                conn.execute("ALTER TABLE runs ADD COLUMN display_name TEXT")
+
+    def delete_history(self, run_id: str) -> bool:
+        with self.tx() as conn:
+            return conn.execute(
+                "DELETE FROM runs WHERE id = ? AND status IN ('SUCCEEDED', 'FAILED')", (run_id,)
+            ).rowcount == 1
+
     def create_run(
         self,
         run_id: str,
@@ -219,6 +229,7 @@ class StateDB:
             "base_sha",
             "wip_commit_sha",
             "plan_summary",
+            "display_name",
             "error",
             "require_approval",
         }:
