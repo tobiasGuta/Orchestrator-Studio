@@ -1,0 +1,43 @@
+# Optional example for a Python project. The server and policy use Studio defaults.
+roles:
+  planner:
+    name: Planner
+    provider: antigravity
+    model: gemini-4-neon
+    effort: high
+    sandbox: read-only
+    description: Break down the requested change and identify dependencies.
+    instructions: Use read-only tools. Schedule review after edits. Assign only necessary work.
+  boilerplate:
+    name: Test fixtures
+    provider: antigravity
+    model: gemini-4-hydrogen
+    effort: low
+    escalate_to: [medium]
+    sandbox: workspace-write
+    description: Prepare test fixtures for the requested behavior.
+    instructions: Follow existing patterns and preserve existing assertions.
+  core_logic:
+    name: Implementation
+    provider: openai
+    model: gpt-6.3-astra
+    effort: medium
+    escalate_to: [high, xhigh]
+    sandbox: workspace-write
+    description: Implement application behavior and regression tests.
+    instructions: Preserve unrelated behavior. Report which checks ran and leave edits uncommitted.
+  security_review:
+    name: Security review
+    provider: openai
+    model: gpt-6.3-astra
+    effort: xhigh
+    sandbox: read-only
+    description: Inspect the completed change for authorization errors and regressions.
+    instructions: Give a file location and failing input for each issue. List unverified assumptions.
+
+default_profile: default
+profiles:
+  default:
+    name: Hybrid
+    planner: planner
+    workers: [boilerplate, core_logic, security_review]

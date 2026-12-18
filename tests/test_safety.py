@@ -17,6 +17,11 @@ from backend.proc import spawn_cli_worker
 from backend.worktree import get_unified_diff, merge_worktree_to_main
 
 
+def hybrid_config():
+    """Keep multi-provider scenarios independent of the user's editable profile."""
+    return load_config(get_project_root() / "examples" / "hybrid.yaml")
+
+
 @pytest.fixture
 def repo(tmp_path):
     path = tmp_path / "repo"
@@ -34,7 +39,7 @@ def repo(tmp_path):
 @pytest.fixture
 def orch(tmp_path, monkeypatch):
     db = StateDB(tmp_path / "db")
-    cfg = load_config()
+    cfg = hybrid_config()
     monkeypatch.setattr(engine, "get_project_root", lambda: tmp_path)
     (tmp_path / "plan.schema.json").write_bytes((get_project_root() / "plan.schema.json").read_bytes())
     monitor = quota.QuotaMonitor(cfg)
@@ -79,7 +84,7 @@ def task(**changes):
 )
 def test_bad_plans(tasks):
     with pytest.raises((ValueError, jsonschema.ValidationError)):
-        engine.validate_plan({"summary": "test", "tasks": tasks}, load_config().roles)
+        engine.validate_plan({"summary": "test", "tasks": tasks}, hybrid_config().snapshot()["workers"])
 
 
 def test_pool_selection():
@@ -420,7 +425,7 @@ def test_timeline_survives_stream_log_truncation(orch):
 def custom_registry():
     from backend.config import OrchestratorConfig
 
-    cfg = load_config().model_dump()
+    cfg = hybrid_config().model_dump()
     cfg["roles"] = {
         "lead": dict(cfg["roles"]["planner"], instructions="Use a minimal plan."),
         "docs": dict(cfg["roles"]["boilerplate"], name="Writer", instructions="Include examples."),
@@ -476,7 +481,7 @@ def test_dynamic_profile_survives_quota_pause_and_config_replacement(orch, repo)
         )["id"]
         await orch._run_tasks[rid]
         assert orch.db.get_run(rid)["status"] == "PAUSED_QUOTA"
-        orch.reload_config(load_config())
+        orch.reload_config(hybrid_config())
         orch.quota.get_quota.return_value = report(0.5)
         await orch.resume_run(rid)
         await orch._run_tasks[rid]
