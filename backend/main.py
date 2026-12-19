@@ -133,7 +133,11 @@ def allowed_headers(headers, *, websocket=False):
 async def validate_loopback_host_and_origin(request: Request, call_next):
     if not allowed_headers(request.headers):
         return JSONResponse(status_code=403, content={"detail": "Disallowed Host or Origin"})
-    return await call_next(request)
+    response = await call_next(request)
+    # Revalidate local dashboard assets after upgrades, retaining ETag-based 304s.
+    if request.url.path == "/" or request.url.path.startswith("/assets/"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
 
 
 class LaunchRunRequest(BaseModel):

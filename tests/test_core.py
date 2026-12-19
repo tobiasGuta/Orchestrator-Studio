@@ -402,3 +402,13 @@ def test_config_save_responses_match_each_request(isolated_client, monkeypatch):
     for reply, expected in zip(replies, broadcasts, strict=True):
         assert reply["config"] == expected == yaml.safe_load(reply["yaml"])
     assert module.engine.cfg == load_config() == second
+
+
+def test_dashboard_revalidates_styles(isolated_client):
+    isolated_client.headers["host"] = "localhost:8765"
+    css = isolated_client.get("/assets/team.css")
+    assert css.status_code == 200 and ".teamTree" in css.text
+    assert css.headers["cache-control"] == "no-cache"
+    cached = isolated_client.get("/assets/team.css", headers={"If-None-Match": css.headers["etag"]})
+    assert cached.status_code == 304
+    assert cached.headers["cache-control"] == "no-cache"

@@ -269,6 +269,18 @@ class StateDB:
             run["profile_name"] = profile["name"] if profile else None
             run["steps"] = self.list_steps(run_id)
             if profile:
+                # Dry planning has no executable step. Expose only its recorded display fields.
+                planner_id = profile.get("planner")
+                planner = profile.get("roles", {}).get(planner_id)
+                if run["simulate"] and planner:
+                    run["simulated_planner"] = {
+                        "role": planner_id,
+                        "role_name": planner.get("name") or planner_id,
+                        "provider": planner["provider"],
+                        "model": planner["model"],
+                        "effort": planner["effort"],
+                        "sandbox": planner["sandbox"],
+                    }
                 for step in run["steps"]:
                     step["role_name"] = (
                         profile.get("roles", {}).get(step["role"], {}).get("name") or step["role"]

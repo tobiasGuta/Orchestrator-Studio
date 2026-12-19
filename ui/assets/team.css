@@ -1,0 +1,115 @@
+/* Profile assignments before launch */
+#teamOverview {
+  container-type: inline-size;
+  margin-top: 16px;
+  font-size: 12px;
+}
+.teamHeading {
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin-bottom: 8px;
+}
+.teamHeading small {
+  flex: 1;
+}
+.teamTree {
+  --line: color-mix(in srgb, var(--accent) 42%, var(--border));
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: center;
+  gap: 40px;
+}
+.teamWorkers {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.teamMember {
+  position: relative;
+  padding: 10px 12px;
+  text-align: left;
+  white-space: normal;
+  min-width: 0;
+  background: var(--bg);
+  color: var(--text);
+  gap: 10px;
+}
+.teamTree > .teamMember {
+  background: var(--soft);
+  border-color: var(--line);
+}
+.teamMember:hover {
+  border-color: var(--accent);
+}
+.teamMember .provider {
+  width: 24px;
+  height: 24px;
+  flex: none;
+}
+.teamIdentity {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.teamIdentity > span {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px 7px;
+  font-size: 13px;
+  font-weight: 630;
+}
+.teamIdentity b {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: .05em;
+  color: var(--accent);
+  font-weight: 650;
+}
+.teamPolicy {
+  display: grid;
+  text-align: right;
+  font-size: 12px;
+  text-transform: capitalize;
+}
+.teamMember small {
+  font-size: 11px;
+  font-weight: 450;
+  color: var(--muted);
+  text-transform: none;
+}
+.teamMember::before, .teamWorkers .teamMember::after {
+  position: absolute;
+  content: "";
+  pointer-events: none;
+  background: var(--line);
+}
+.teamMember::before {
+  top: 50%;
+  right: 100%;
+  width: 21px;
+  height: 1px;
+}
+.teamTree > .teamMember::before {
+  left: 100%;
+}
+.teamWorkers .teamMember::after {
+  right: calc(100% + 20px);
+  width: 1px;
+  top: -6px;
+  bottom: -6px;
+}
+.teamWorkers .teamMember:first-child::after { top: 50%; }
+.teamWorkers .teamMember:last-child::after { bottom: 50%; }
+@container (max-width: 650px) {
+  .teamHeading small { order: 3; flex-basis: 100%; }
+  .teamTree { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .teamTree > .teamMember::before { display: none; }
+  .teamWorkers { margin-left: 32px; }
+  .teamWorkers .teamMember:first-child::after { top: -10px; }
+}
+@container (max-width: 355px) {
+  .teamMember { padding: 8px; gap: 6px; flex-wrap: wrap; }
+  .teamPolicy { flex-basis: 100%; display: flex; gap: 8px; margin-left: 30px; }
+}

@@ -7,6 +7,7 @@
     <script src="/assets/prism.min.js" data-manual></script>
     <script src="/assets/theme.js"></script>
     <link rel="stylesheet" href="/assets/studio.css" />
+    <link rel="stylesheet" href="/assets/team.css" />
     <link rel="stylesheet" href="/assets/guide.css" />
     <script defer src="/assets/guide.js"></script>
   </head>
@@ -130,6 +131,14 @@
             <label class="remember"
               ><input type="checkbox" id="rememberProfile" />Remember profile for this path</label
             >
+            <section id="teamOverview" aria-labelledby="teamTitle" hidden>
+              <div class="row teamHeading">
+                <strong id="teamTitle">Team overview</strong>
+                <small id="teamSummary" role="status"></small>
+                <button class="guideLink" id="editTeam" aria-haspopup="dialog">Edit profile</button>
+              </div>
+              <div class="teamTree" id="teamTree"></div>
+            </section>
             <dialog id="picker" aria-labelledby="pickerTitle">
               <div class="row">
                 <h2 id="pickerTitle">Select repository</h2>
@@ -645,8 +654,49 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
         showQuotaWarning();
         markDraft();
       }
+      function renderTeam(dirty) {
+        const { roles, profiles } = state.config;
+        const profile = profiles[selectedProfile];
+        const workers = profile.workers.filter((id) => roles[id].enabled);
+        const canWrite = workers.some((id) => roles[id].sandbox === "workspace-write");
+        const member = (id, assignment) => {
+          const role = roles[id];
+          const name = esc(roleLabel(id, role));
+          const label = name.trim().toLowerCase() === assignment.toLowerCase() ? "" : name;
+          const provider = role.provider === "openai" ? "Codex" : "Antigravity";
+          const access = role.sandbox === "workspace-write" ? "Workspace write" : "Read-only";
+          return `<button class="teamMember" data-member="${esc(id)}" type="button"
+            title="Open role settings for ${name}">
+            ${logo(role.provider)}
+            <span class="teamIdentity">
+              <span><b>${assignment}</b> ${label}</span>
+              <small>${provider} · ${esc(role.model)}</small>
+            </span>
+            <span class="teamPolicy"><span>${esc(role.effort)}</span><small>${access}</small></span>
+          </button>`;
+        };
+        $("teamSummary").textContent = [
+          "1 planner",
+          workers.length + (workers.length === 1 ? " worker" : " workers"),
+          canWrite ? "Write enabled" : "Read-only",
+          ...(dirty ? ["Unsaved changes"] : []),
+        ].join(" · ");
+        $("teamTree").innerHTML = member(profile.planner, "Planner") +
+          `<div class="teamWorkers">${workers.map((id) => member(id, "Worker")).join("")}</div>`;
+        $("teamOverview").hidden = false;
+      }
+      $("editTeam").onclick = () => editProfile(false);
+      $("teamTree").onclick = (event) => {
+        const member = event.target.closest("[data-member]");
+        if (!member) return;
+        const panel = $("rolesContainer").querySelector(`details[data-name="${CSS.escape(member.dataset.member)}"]`);
+        panel.open = true;
+        panel.querySelector("summary").focus({ preventScroll: true });
+        panel.scrollIntoView({ block: "nearest" });
+      };
       function markDraft() {
         const dirty = JSON.stringify(state.config) !== JSON.stringify(savedConfig);
+        renderTeam(dirty);
         $("draftNote").hidden = !dirty;
         $("discardRoles").hidden = !dirty;
       }
@@ -1029,9 +1079,9 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
         ${r.wip_commit_sha ? `<span class="pill mono">WIP: ${esc(r.wip_commit_sha.slice(0, 8))}</span>` : ""}
       `;
 
-        const steps = r.steps || [];
+        const steps = monitorSteps(r);
         renderGraph(steps);
-        renderUsage(steps, r.simulate);
+        renderUsage(r.steps || [], r.simulate);
         if (state.activeTab === "timeline") renderTimeline();
         if (!steps.length) {
           $("dagGrid").innerHTML =
@@ -1053,6 +1103,10 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
                </select>`
                   : `<span class="pill mono">effort=${esc(s.effort)}</span>`;
 
+              const idPrefix =
+                s.task_id === "plan" || s.task_id.trim().toLowerCase() === s.title.trim().toLowerCase()
+                  ? ""
+                  : `<span class="mono">${esc(s.task_id)}</span> `;
               const pauseBox =
                 s.status === "PAUSED_QUOTA"
                   ? `<div class="pause-banner"><strong>PAUSED_QUOTA</strong>: ${esc(s.pause_reason || "Waiting for reset")}<br/><span class="mono">wake_at: ${esc(s.wake_at || "manual")}</span></div>`
@@ -1063,7 +1117,7 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
               return `
             <div class="step-card ${esc(s.status)}">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
-                <strong><span class="mono">${esc(s.task_id)}</span> ${esc(s.title)}</strong>
+                <strong>${idPrefix}${esc(s.title)}</strong>
                 <span class="pill ${statusPillClass(s.status)}">${esc(s.status)}</span>
               </div>
               <div class="meta-line">
@@ -1181,6 +1235,28 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
       });
 
       const moving = new Set(["RUNNING", "VERIFICATION_GATE", "PREFLIGHT"]);
+      // Keep visual planning edges out of the scheduler, approvals and usage totals.
+      function monitorSteps(run) {
+        let steps = run.steps || [];
+        if (!steps.some((step) => step.task_id === "plan")) {
+          if (!run.simulate || !run.simulated_planner || (!run.plan_summary && run.status !== "PLANNING"))
+            return steps;
+          steps = [
+            {
+              ...run.simulated_planner,
+              task_id: "plan",
+              title: "Create task plan",
+              goal: run.plan_summary || run.goal,
+              status: run.plan_summary ? "SUCCEEDED" : "RUNNING",
+              depends_on: [],
+            },
+            ...steps,
+          ];
+        }
+        return steps.map((step) =>
+          step.task_id !== "plan" && !step.depends_on.length ? { ...step, depends_on: ["plan"] } : step,
+        );
+      }
       function renderGraph(steps) {
         const graph = $("graph");
         if (!steps.length) {
@@ -1230,7 +1306,7 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
           }
           const label = s.status.replaceAll("_", " ").toLowerCase();
           nodes += `<button class="node ${esc(s.status)}" style="left:${x}px;top:${y}px" data-node="${esc(s.task_id)}" aria-pressed="${focusStep === s.task_id}" title="${esc(s.title)} · Depends on: ${esc(s.depends_on.join(", ") || "none")}">
-   <span>${logo(s.provider)}${esc(s.task_id)} · ${esc(s.role_name || s.role.replaceAll("_", " "))}</span><strong>${esc(s.title)}</strong><small>${esc(label)}</small></button>`;
+   <span>${logo(s.provider)}${s.task_id === "plan" ? "" : esc(s.task_id) + " · "}${esc(s.role_name || s.role.replaceAll("_", " "))}</span><strong>${esc(s.title)}</strong><small>${esc(label)}</small></button>`;
         }
         graph.innerHTML = `<div class="row"><b>Task graph</b><progress max="${steps.length}" value="${done}"></progress><small>${done} / ${steps.length} complete</small><button class="icon" data-node="">All tasks</button></div>
  <div class="graphScroll"><div class="plot" style="width:${width}px;height:${height}px"><svg width="${width}" height="${height}"><defs><marker id="arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><polygon points="0,0 6,3 0,6" fill="var(--muted)"/></marker></defs>${edges}</svg>${nodes}</div></div>`;

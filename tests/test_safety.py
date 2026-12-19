@@ -680,3 +680,24 @@ def test_missing_snapshot_role_label(orch):
     with orch.db.tx() as conn:
         conn.execute("UPDATE run_profiles SET snapshot=? WHERE run_id='old'", (json.dumps(snapshot),))
     assert orch.db.get_run("old")["steps"][0]["role_name"] == "boilerplate"
+
+
+def test_dry_planner_display_uses_snapshot_without_worker_dispatch(orch, monkeypatch):
+    async def run():
+        monkeypatch.setattr(engine.asyncio, "sleep", AsyncMock())
+        orch.reload_config(custom_registry())
+        rid = (await orch.launch_run(".", "guide", simulate=True, require_approval=True))["id"]
+        await orch._run_tasks[rid]
+        orch.reload_config(hybrid_config())
+        plan = orch.db.get_run(rid)
+        assert plan["status"] == "AWAITING_APPROVAL"
+        assert plan["plan_summary"]
+        assert plan["simulated_planner"]["role"] == "lead"
+        assert "instructions" not in plan["simulated_planner"]
+        assert [s["task_id"] for s in plan["steps"]] == ["t1"]
+        await orch.approve_run(rid)
+        await orch._run_tasks[rid]
+        assert orch.db.get_run(rid)["status"] == "SUCCEEDED"
+        orch.quota.get_quota.assert_not_called()
+
+    asyncio.run(run())
