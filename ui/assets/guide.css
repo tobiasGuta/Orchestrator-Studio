@@ -23,6 +23,7 @@ body:has(#studioGuide[open]) {
   width: min(960px, 95vw);
   height: min(760px, 92dvh);
   padding: 0;
+  overflow: hidden;
   border: 1px solid var(--border);
   border-radius: 18px;
   box-shadow: 0 22px 100px #07071655;
@@ -53,6 +54,7 @@ body:has(#studioGuide[open]) {
   display: grid;
   grid-template-columns: 228px minmax(0, 1fr);
   min-height: 0;
+  overflow: hidden;
 }
 .guideIndex {
   background: var(--bg);
@@ -93,8 +95,11 @@ body:has(#studioGuide[open]) {
   font-weight: 650;
 }
 .guideReader {
-  padding: 32px 40px;
-  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  padding: 32px 40px 44px;
+  overflow-y: auto;
+  overflow-x: hidden;
   overscroll-behavior: contain;
   font-size: 14px;
   line-height: 1.7;
@@ -191,9 +196,13 @@ body:has(#studioGuide[open]) {
   border-color: var(--warn);
 }
 .guidePager {
-  margin-top: 26px;
+  flex-shrink: 0;
+  margin-top: auto;
   border-top: 1px solid var(--border);
-  padding-top: 18px;
+  padding: 18px 0 8px;
+}
+.guideReader article:not([hidden]) {
+  padding-bottom: 26px;
 }
 .guidePager button {
   white-space: normal;
@@ -224,7 +233,7 @@ body:has(#studioGuide[open]) {
     padding: 7px;
   }
   .guideReader {
-    padding: 20px;
+    padding: 20px 20px 36px;
   }
   .guideReader h2 {
     font-size: 21px;

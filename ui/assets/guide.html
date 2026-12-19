@@ -58,7 +58,7 @@
         A role defines an agent’s job and permissions. A profile picks one enabled read-only planner and at
         least one other enabled worker. Use a single provider or mix providers.
       </p>
-      <h3>Build a Codex-only profile</h3>
+      <h3>Build a custom profile</h3>
       <ol>
         <li>
           Under <b>Role settings</b>, choose <b>+ Profile</b>. Give it a name and select an existing planner
@@ -66,7 +66,7 @@
         </li>
         <li>
           Choose <b>+ Role</b> for each missing role below. New roles join the selected profile as workers and
-          start read-only. Expand each role, choose the Codex provider and check its model, permissions and
+          start read-only. Expand each role, pick Antigravity or Codex, and check its model, permissions and
           effort.
         </li>
         <li>
@@ -108,7 +108,9 @@
       <p>
         For a review-only profile, leave out Implementation. For Antigravity only, select Antigravity for all
         three roles and pick available models. For a mixed team, try an Antigravity planner with Codex
-        workers. Check every selected role before launch.
+        workers. Check every selected role before launch. Independent read-only workers from different
+        providers can run in parallel when neither runs a host test, while workspace-write tasks and host test
+        commands run one at a time on the shared Git worktree.
       </p>
       <h3>Keep profiles independent</h3>
       <p>
@@ -120,48 +122,86 @@
     <article id="roles" data-title="Role templates">
       <h2>Write a clear responsibility</h2>
       <p>
-        <b>Responsibility shown to planner</b> tells the planner when to assign work to a worker. Name the
-        action, scope and expected result. <b>Agent instructions</b> tell that role how to work, what to
-        preserve and what evidence to return.
+        Keep each field focused on what reads it. The planner sees each enabled worker’s ID, name,
+        responsibility and sandbox—not its instructions—so responsibilities should make routing unambiguous.
       </p>
-      <p>
-        “Handle backend stuff” could mean editing, testing or reviewing. “Fix pricing calculations in the cart
-        module and report which totals changed” gives the planner a specific job to assign.
-      </p>
+      <table>
+        <caption>
+          What each agent sees
+        </caption>
+        <thead>
+          <tr>
+            <th>Field</th>
+            <th>Read by</th>
+            <th>Best used for</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><b>Responsibility</b> (up to 500 chars)</td>
+            <td>Planner &amp; worker</td>
+            <td>When to pick this worker—and when not to.</td>
+          </tr>
+          <tr>
+            <td><b>Agent instructions</b> (up to 8,000 chars)</td>
+            <td>That role only</td>
+            <td>Working style, guardrails, stop conditions, and report format.</td>
+          </tr>
+          <tr>
+            <td><b>Repo AGENTS.md</b></td>
+            <td>CLI inside worktree</td>
+            <td>Project-specific build commands, layout, and coding conventions.</td>
+          </tr>
+          <tr>
+            <td><b>Engineering goal</b></td>
+            <td>Planner &amp; tasks</td>
+            <td>This run’s target files, constraints, and verification check.</td>
+          </tr>
+        </tbody>
+      </table>
       <h3>Planner · read-only</h3>
       <p>
-        The profile selects the planner directly. Put planning rules in its instructions. The planner sees
-        worker IDs, names, responsibilities and sandboxes. Include essential assignment details in the
-        responsibility.
+        The profile selects the planner directly. Put planning rules in its instructions and treat these
+        templates as starting points you can adapt to your workflow.
       </p>
       <blockquote data-copy="Planner responsibility">
-        Turn a bug report into small tasks with clear dependencies and verification steps.
+        Break an engineering goal into minimal, checkable tasks with explicit dependencies.
       </blockquote>
       <blockquote data-copy="Planner instructions">
-        Use available read-only tools. Assign edits to a worker with write access. Schedule review after the
-        fix. Use the project’s supported test command when appropriate. Flag missing context instead of
-        inventing file paths.
+        Inspect the repository using read-only tools before planning. Produce the fewest tasks needed. Assign
+        file edits only to workspace-write roles, keep overlapping edits sequential via depends_on, and
+        schedule review after changes complete. Use a supported verify_cmd only where appropriate, and flag
+        missing context instead of guessing file paths.
       </blockquote>
       <h3>Implementation · workspace-write</h3>
       <blockquote data-copy="Worker responsibility">
-        Fix incorrect totals in the cart module. Preserve the public interface and report the behavior that
-        changed.
+        Modify source code and tests to fulfill assigned implementation or bug-fix tasks. Do not use for
+        read-only audits or planning.
       </blockquote>
       <blockquote data-copy="Worker instructions">
-        Reproduce the failing case, then make the smallest change that fixes it. Preserve existing assertions.
-        Leave changes uncommitted for Studio. Report changed files, checks performed and any remaining
-        uncertainty.
+        Reproduce or inspect the target behavior first, then make the smallest change that satisfies the task.
+        Preserve existing interfaces and test assertions unless the goal asks to change them. Leave edits
+        uncommitted for Studio. Report changed files, checks run, and any remaining uncertainty.
       </blockquote>
       <h3>Review · read-only</h3>
       <blockquote data-copy="Reviewer responsibility">
-        Review the completed cart change for pricing regressions and missing edge cases. Report findings
-        without editing files.
+        Audit completed changes or trace existing code for bugs, edge cases, and security risks without
+        editing files.
       </blockquote>
       <blockquote data-copy="Reviewer instructions">
-        Compare the changed code with the original behavior. Check empty carts, zero quantity and mixed
-        quantities. For each issue give the file, a failing input and the expected result. State which checks
-        you could not run.
+        Inspect git diff and the surrounding code. Focus on behavioral regressions, missing edge cases,
+        concurrency or auth risks, and test gaps rather than style preferences. For each finding, include the
+        file path, a concrete failure case, and the expected behavior. State which checks you could not run.
       </blockquote>
+      <h3>Quick check before saving</h3>
+      <ul>
+        <li>Could you choose between your enabled workers using only their responsibilities?</li>
+        <li>
+          Does each role’s sandbox match its job (read-only for planners/reviewers, workspace-write for
+          builders)?
+        </li>
+        <li>Would these instructions still make sense if you ran this profile on a different repository?</li>
+      </ul>
       <p>
         Copy one field at a time and adapt it to your repository. Keep secrets out of roles, goals and logs.
         Studio stores role settings in orchestrator.yaml and snapshots them with new runs.
@@ -336,6 +376,25 @@
           <a href="https://developers.openai.com/codex/subagents/">OpenAI · Subagents</a> discusses
           independent research and the conflicts that simultaneous edits can cause. Studio schedules its own
           workers.
+        </li>
+      </ul>
+      <h3>Role design and prompting</h3>
+      <ul>
+        <li>
+          <a href="https://www.anthropic.com/research/building-effective-agents"
+            >Anthropic · Building effective agents</a
+          >
+          covers orchestrator-worker workflows and clear boundaries between roles.
+        </li>
+        <li>
+          <a href="https://aistudio.google.com/docs/prompting-strategies"
+            >Google · Prompt design strategies</a
+          >
+          covers structuring instructions, constraints, and output format for Gemini models.
+        </li>
+        <li>
+          <a href="https://agents.md/">AGENTS.md</a> covers keeping repository-level conventions in the
+          project instead of repeating them in every role.
         </li>
       </ul>
       <h3>Model settings and permissions</h3>
