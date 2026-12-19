@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Orchestrator Studio — Cross-Subscription Local Control Plane</title>
+    <title>Orchestrator Studio · Cross-Subscription Local Control Plane</title>
     <script src="/assets/prism.min.js" data-manual></script>
     <script src="/assets/theme.js"></script>
     <link rel="stylesheet" href="/assets/studio.css" />
@@ -511,7 +511,7 @@
               const pct = Math.min(100, Math.max(0, Number(b.remaining_pct) || 0));
               const reset = b.reset_time ? new Date(b.reset_time).toLocaleString() : "";
               return `<div class="metric" title="${esc(b.bucket_id)}${reset ? " · Resets " + esc(reset) : ""}">
-             <div class="row"><span>${esc({ "5h": "5-hour", weekly: "Weekly" }[b.window_type] || b.window_type)}</span><b>${b.disabled ? "Off" : b.remaining_pct == null ? "—" : percent(b)}</b></div>
+             <div class="row"><span>${esc({ "5h": "5-hour", weekly: "Weekly" }[b.window_type] || b.window_type)}</span><b>${b.disabled ? "Off" : b.remaining_pct == null ? "-" : percent(b)}</b></div>
              <div class="track"><div class="${pct < 10 ? "low" : ""}" style="width:${b.disabled ? 0 : pct}%;min-width:${!b.disabled && b.remaining_fraction > 0 ? 2 : 0}px"></div></div>
 ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></small>` : ""}</div>`;
             };
@@ -997,7 +997,7 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
         const r = state.activeRun;
         if (!r) return;
         $("activeRunTitle").innerHTML =
-          `${esc(r.display_name || r.id)} &mdash; <span style="color:var(--text);text-transform:none;letter-spacing:0;">${esc(r.goal)}</span>`;
+          `${esc(r.display_name || r.id)} · <span style="color:var(--text);text-transform:none;letter-spacing:0;">${esc(r.goal)}</span>`;
 
         const actions = [];
         if (r.status === "AWAITING_APPROVAL") {
@@ -1049,7 +1049,7 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
 
               const pauseBox =
                 s.status === "PAUSED_QUOTA"
-                  ? `<div class="pause-banner"><strong>PAUSED_QUOTA</strong> &mdash; ${esc(s.pause_reason || "Waiting for reset")}<br/><span class="mono">wake_at: ${esc(s.wake_at || "manual")}</span></div>`
+                  ? `<div class="pause-banner"><strong>PAUSED_QUOTA</strong>: ${esc(s.pause_reason || "Waiting for reset")}<br/><span class="mono">wake_at: ${esc(s.wake_at || "manual")}</span></div>`
                   : s.pause_reason
                     ? `<div style="color:var(--err);font-size:11.5px;">${esc(s.pause_reason)}</div>`
                     : "";
@@ -1245,7 +1245,7 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
           cached = u.cache_read_tokens || 0;
         const total =
           (u.input_tokens || 0) + (step.provider === "openai" && !state.activeRun.simulate ? 0 : cached);
-        return total ? ((100 * cached) / total).toFixed(1) + "%" : "—";
+        return total ? ((100 * cached) / total).toFixed(1) + "%" : "-";
       }
       function renderUsage(steps, simulated) {
         const fmt = (n) => (n || 0).toLocaleString();
@@ -1527,7 +1527,7 @@ ${s.verify_output}`
               const total = spans.reduce((v, x) => v + Math.max(0, x.end - x.start), 0);
               return `<div class="timing"><span>${logo(s.provider)}${esc(s.task_id)} · ${esc(s.role_name || s.role.replaceAll("_", " "))}</span>
  <div class="lane">${spans.map(({ start: t, end }, i) => `<span title="Attempt ${i + 1} · ${new Date(t).toLocaleTimeString()} · ${duration(end - t)}" style="left:${(100 * (t - start)) / range}%;width:${(100 * (end - t)) / range}%"></span>`).join("")}</div>
- <b>${spans.length ? duration(total) : "—"}</b></div>`;
+ <b>${spans.length ? duration(total) : "-"}</b></div>`;
             })
             .join("") +
           `<small>Each bar includes execution and verification. Gaps include waits between attempts.${interrupted ? " Interrupted attempts without a known end time are omitted." : ""}</small>`;

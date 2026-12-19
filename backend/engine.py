@@ -446,7 +446,7 @@ class OrchestratorEngine:
                     "id": f"t{index}",
                     "title": role["name"] or key,
                     "role": key,
-                    "goal": f"{purpose} — {goal}",
+                    "goal": f"{purpose}: {goal}",
                     "target_files": [],
                     "verify_cmd": None if role["sandbox"] == "read-only" else "pytest -q",
                     "depends_on": [f"t{index - 1}"] if index > 1 else [],
