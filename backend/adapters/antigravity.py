@@ -303,11 +303,13 @@ class AgyResidentWorker:
 
         await _consume_turn()
         rc = self.proc.returncode
+        lines, errors = [], []
         if not result_obj or self.schema_path or rc is not None:
             rc = await self.proc.wait()
             lines, errors = await self._stderr_task
-            status, msg, reset = classify_agy_stderr_error(errors, lines, rc)
-            if rc or not result_obj or errors:
+            # Stderr includes diagnostics from earlier turns and internal retries.
+            if rc or not result_obj:
+                status, msg, reset = classify_agy_stderr_error(errors, lines, rc)
                 return WorkerOutcome(
                     status=status,
                     external_session_id=self.conversation_id,
@@ -344,6 +346,10 @@ class AgyResidentWorker:
                 r"deadline_exceeded|unavailable|overload|\b5[0-9]{2}\b", details
             ):
                 status = "OVERLOAD"
+            elif status_str != "SUCCESS" and errors:
+                # Only use stderr as a fallback for an unclassified failed result.
+                status, diagnostic, _ = classify_agy_stderr_error(errors, lines, rc)
+                error = diagnostic or error
             return WorkerOutcome(
                 status=status,
                 external_session_id=self.conversation_id,
@@ -382,6 +388,11 @@ class AgyResidentWorker:
 
     async def finish(self, outcome):
         """A resident turn is provisional until the stream exits cleanly."""
+        if self.proc is None:
+            if outcome.status == "SUCCESS" and outcome.exit_code != 0:
+                outcome.status = "HARD_ERROR"
+                outcome.error_message = "Antigravity closed without a confirmed exit code"
+            return outcome
         try:
             async with asyncio.timeout(10):
                 self.proc.stdin.close()
@@ -390,7 +401,7 @@ class AgyResidentWorker:
                 rc = await self.proc.wait()
                 lines, errors = await self._stderr_task
                 outcome.exit_code = rc
-                if rc or errors:
+                if rc:
                     outcome.status, outcome.error_message, outcome.reset_after_seconds = (
                         classify_agy_stderr_error(errors, lines, rc)
                     )

@@ -92,6 +92,7 @@ class OrchestratorEngine:
         self.agy = AntigravityAdapter(cfg, log_dir=log_dir)
         self.codex = CodexAdapter(cfg)
         self._run_tasks: dict[str, asyncio.Task[None]] = {}
+        self._checkpoint_locks: dict[str, asyncio.Lock] = {}
         self._wake_task: asyncio.Task[None] | None = None
         self._cancelled_runs: set[str] = set()
 
@@ -192,6 +193,7 @@ class OrchestratorEngine:
                         await self.agy.close_run_workers(rid)
                     finally:
                         self._run_tasks.pop(rid, None)
+                        self._checkpoint_locks.pop(rid, None)
 
         self._run_tasks[rid] = asyncio.create_task(dispatch())
 
@@ -548,6 +550,14 @@ class OrchestratorEngine:
                 sim_pause_triggered = True
             await self._execute_single_step(run, step, trigger_sim_pause=do_sim_pause)
 
+    async def _checkpoint(self, run, message: str) -> str | None:
+        # Concurrent readers share one worktree and Git index.
+        rid = run["id"]
+        async with self._checkpoint_locks.setdefault(rid, asyncio.Lock()):
+            sha = await checkpoint_wip(run["worktree_path"], message)
+            self.db.update_run(rid, wip_commit_sha=sha)
+            return sha
+
     async def _execute_single_step(
         self,
         run: dict[str, Any],
@@ -573,10 +583,7 @@ class OrchestratorEngine:
                 report = await self.quota.get_quota(step["provider"], force=True)
                 headroom, reset, bucket = report.effective_headroom_for_model(step["model"])
                 if not report.ok or headroom <= 0:
-                    sha = await checkpoint_wip(
-                        run["worktree_path"], "chore(orch): quota preflight checkpoint"
-                    )
-                    self.db.update_run(run_id, wip_commit_sha=sha)
+                    sha = await self._checkpoint(run, "chore(orch): quota preflight checkpoint")
                     wake = _add_buffer_iso(reset, 300, self.cfg.policy.quota_resume_buffer_sec)
                     self.db.transition_step(
                         step_id,
@@ -643,7 +650,13 @@ class OrchestratorEngine:
                 await self.broadcast_run_state(run_id)
 
                 v_ok, v_out = await self._run_verification_gate(run, step, attempt)
-                self.db.update_step_fields(step_id, verify_output=v_out)
+                # A successful verification may still be followed by a worker shutdown timeout.
+                if v_ok:
+                    self.db.update_step_fields(
+                        step_id, verify_output=v_out, last_error_hash=None, consecutive_same_error=0
+                    )
+                else:
+                    self.db.update_step_fields(step_id, verify_output=v_out)
                 await self.emit(
                     run_id,
                     "verification_result",
@@ -661,11 +674,10 @@ class OrchestratorEngine:
             if outcome.status == "QUOTA_EXHAUSTED":
                 wip_sha = run.get("wip_commit_sha")
                 if not run["simulate"] and run.get("worktree_path"):
-                    wip_sha = await checkpoint_wip(
-                        run["worktree_path"],
+                    wip_sha = await self._checkpoint(
+                        run,
                         f"chore(orch): WIP checkpoint on quota pause ({step['task_id']})",
                     )
-                    self.db.update_run(run_id, wip_commit_sha=wip_sha)
                     if self.db.get_worker_session(run_id, step_id):
                         self.db.upsert_worker_session(
                             run_id=run_id,
@@ -756,11 +768,10 @@ class OrchestratorEngine:
 
             if v_ok:
                 if not run["simulate"] and run.get("worktree_path"):
-                    sha = await checkpoint_wip(
-                        run["worktree_path"],
+                    await self._checkpoint(
+                        run,
                         f"feat(orch): verified {step['task_id']} - {step['title']}",
                     )
-                    self.db.update_run(run_id, wip_commit_sha=sha)
                 self.db.transition_step(step_id, "SUCCEEDED", pause_reason=None)
                 await self.broadcast_run_state(run_id)
                 return
@@ -820,7 +831,12 @@ class OrchestratorEngine:
         step: dict[str, Any],
         resume_sid: str | None,
     ) -> str:
-        if resume_sid and step.get("verify_output") and int(step["attempt"]) >= 1:
+        if (
+            resume_sid
+            and step.get("verify_output")
+            and step.get("last_error_hash")
+            and int(step["attempt"]) >= 1
+        ):
             return (
                 f"Verification command `{step.get('verify_cmd')}` failed on the previous attempt.\n\n"
                 f"Exact verification output:\n```\n{step['verify_output'][-3000:]}\n```\n\n"
@@ -828,7 +844,7 @@ class OrchestratorEngine:
             )
         if resume_sid and run.get("wip_commit_sha"):
             return (
-                f"Execution paused due to quota limit and has now resumed. "
+                f"Execution has resumed. "
                 f"Your worktree is preserved at WIP commit {run['wip_commit_sha']}. "
                 f"Inspect `git status` and `git diff`, then continue task '{step['title']}' "
                 f"without redoing already-completed edits.\n\nGoal: {step['goal']}"

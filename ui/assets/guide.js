@@ -127,7 +127,7 @@
       ". " +
       (canEdit
         ? "This profile can edit files. Check the plan to see which worker gets the change."
-        : "This profile is read-only. For edits, add a worker with workspace-write access.") +
+        : "This profile is read-only. For edits, select a profile with a workspace-write worker or add one here.") +
       (draft ? " Save your changes before launching." : "");
   }
 

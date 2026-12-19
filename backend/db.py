@@ -270,7 +270,9 @@ class StateDB:
             run["steps"] = self.list_steps(run_id)
             if profile:
                 for step in run["steps"]:
-                    step["role_name"] = profile["roles"][step["role"]]["name"] or step["role"]
+                    step["role_name"] = (
+                        profile.get("roles", {}).get(step["role"], {}).get("name") or step["role"]
+                    )
             run["sessions"] = self.list_worker_sessions(run_id)
             # Keep all attempt boundaries even after verbose logs exceed the UI event limit.
             run["timeline"] = [

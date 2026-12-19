@@ -14,7 +14,7 @@ A local, loopback-only (`127.0.0.1`) Python FastAPI + WebSocket orchestrator tha
 
 Open **Guide** next to **Refresh quotas** for a walkthrough, a check of the selected profile, copyable role instructions and example goals. **Role guide** in Role settings opens the templates directly. The guide runs locally. External references open only when selected.
 
-The included Default profile is read-only. For edits, add a worker with `workspace-write` and save the profile. See [the hybrid example](examples/hybrid.yaml) for an optional four-role setup. The multi-provider tests use this example independently of your saved roles.
+The included Default profile is read-only. For edits, select **Coding** in New run. It uses an Antigravity planner, a Codex writer and a read-only Codex reviewer. You can also create your own profile with a `workspace-write` worker. See [the hybrid example](examples/hybrid.yaml) for an optional four-role setup. The multi-provider tests use this example independently of your saved roles.
 
 ## Quickstart
 

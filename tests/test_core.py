@@ -265,6 +265,7 @@ def isolated_client(tmp_path, monkeypatch):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     module.app.state.test_db = module.db
+    module.app.state.test_module = module
     yield TestClient(module.app)
     module.db.close()
 
@@ -364,3 +365,40 @@ def test_history_migration(tmp_path):
             assert previous["goal"] == "Keep this"
         finally:
             db.close()
+
+
+def test_launch_expands_bare_tilde(isolated_client, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    response = isolated_client.post(
+        "/api/runs",
+        headers={"host": "localhost:8765"},
+        json={"goal": "review", "repo_path": "~", "simulate": True},
+    )
+    assert response.status_code == 200
+    assert response.json()["run"]["repo_path"] == str(tmp_path)
+
+
+def test_config_save_responses_match_each_request(isolated_client, monkeypatch):
+    import yaml
+
+    module = isolated_client.app.state.test_module
+    first = module.cfg.model_copy(deep=True)
+    second = first.model_copy(deep=True)
+    first.policy.require_plan_approval = True
+    second.policy.require_plan_approval = False
+    broadcasts = []
+
+    async def delayed_broadcast(message):
+        await asyncio.sleep(0)
+        broadcasts.append(message["config"])
+
+    monkeypatch.setattr(module.ws_hub, "broadcast", delayed_broadcast)
+
+    async def run():
+        return await asyncio.gather(module.update_config(first), module.update_config(second))
+
+    replies = asyncio.run(run())
+    assert broadcasts == [first.model_dump(mode="json"), second.model_dump(mode="json")]
+    for reply, expected in zip(replies, broadcasts, strict=True):
+        assert reply["config"] == expected == yaml.safe_load(reply["yaml"])
+    assert module.engine.cfg == load_config() == second

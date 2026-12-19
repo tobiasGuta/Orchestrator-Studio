@@ -57,7 +57,21 @@ roles:
     effort: high
     sandbox: read-only
     escalate_to: []
+  implementation:
+    name: Implementation
+    description: Implement requested code changes and regression tests.
+    instructions: Preserve unrelated behavior and report the checks you ran. Leave edits uncommitted.
+    enabled: true
+    provider: openai
+    model: gpt-6.3-astra
+    effort: medium
+    sandbox: workspace-write
+    escalate_to: [high]
 profiles:
+  coding:
+    name: Coding
+    planner: planner
+    workers: [implementation, security_review]
   default:
     name: Default
     planner: planner

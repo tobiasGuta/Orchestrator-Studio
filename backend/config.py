@@ -278,9 +278,7 @@ def remember_models(catalog: dict[str, list[str]]) -> None:
     for model, efforts in catalog.items():
         if model not in OPENAI_ALLOWED_MODELS:
             models[model] = list(dict.fromkeys([*models.get(model, []), *efforts]))
-    with tempfile.NamedTemporaryFile(mode="w", dir=folder, delete=False) as tmp:
-        json.dump(models, tmp)
-    os.replace(tmp.name, target)
+    _atomic_write(target, json.dumps(models))
 
 
 def _cached_models() -> dict[str, list[str]]:
@@ -320,19 +318,21 @@ def load_config(path: pathlib.Path | None = None) -> OrchestratorConfig:
 def save_config(cfg: OrchestratorConfig, path: pathlib.Path | None = None) -> str:
     cfg_path = path or get_config_path()
     dumped = yaml.safe_dump(cfg.model_dump(mode="json"), sort_keys=False, indent=2)
-    with tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=cfg_path.parent, delete=False
-    ) as tmp:
+    _atomic_write(cfg_path, dumped)
+    return dumped
+
+
+def _atomic_write(target: pathlib.Path, text: str) -> None:
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, delete=False) as tmp:
         tmp_path = pathlib.Path(tmp.name)
         try:
-            tmp.write(dumped)
+            tmp.write(text)
             tmp.flush()
             os.fsync(tmp.fileno())
             tmp.close()
-            os.replace(tmp_path, cfg_path)
+            os.replace(tmp_path, target)
         finally:
             tmp_path.unlink(missing_ok=True)
-    return dumped
 
 
 def build_sanitized_env(extra: dict[str, str] | None = None) -> dict[str, str]:

@@ -13,7 +13,7 @@ from ..proc import (
     reap_process_group,
     spawn_cli_worker,
 )
-from ..worktree import get_unified_diff
+from ..worktree import worktree_fingerprint
 from .base import EventCallback, SessionCallback, TokenUsage, WorkerOutcome
 
 QUOTA_PATTERNS = (
@@ -107,7 +107,7 @@ class CodexAdapter:
             output_schema_path=output_schema_path,
         )
         abs_wt = str(pathlib.Path(worktree_path).resolve())
-        before = await get_unified_diff(abs_wt, "HEAD")
+        before = None if output_schema_path else await worktree_fingerprint(abs_wt)
         proc = await spawn_cli_worker(cmd, cwd=abs_wt, env=build_sanitized_env())
         key = f"{run_id}:{step_id}"
         self._active_procs[key] = proc
@@ -235,7 +235,9 @@ class CodexAdapter:
         if output_schema_path is not None and final_text:
             try:
                 structured = json.loads(final_text)
-            except json.JSONDecodeError:
+                if not isinstance(structured, dict):
+                    raise ValueError("Expected a plan object")
+            except ValueError:
                 return WorkerOutcome(
                     status="HARD_ERROR",
                     response_text=final_text,
@@ -246,7 +248,8 @@ class CodexAdapter:
                 )
 
         if not final_text:
-            if output_schema_path or before == await get_unified_diff(abs_wt, "HEAD"):
+            after = await worktree_fingerprint(abs_wt) if before is not None else None
+            if after is None or before == after:
                 return WorkerOutcome(
                     status="HARD_ERROR",
                     external_session_id=thread_id,

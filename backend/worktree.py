@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import os
 import pathlib
+import stat
 import re
 from dataclasses import dataclass
 
@@ -97,17 +101,85 @@ async def checkpoint_wip(worktree_path: str, message: str) -> str | None:
     return sha_out.strip() if rc == 0 else None
 
 
+MAX_UNTRACKED_PREVIEWS = 32
+MAX_PREVIEW_BYTES = 2 * 1024 * 1024
+
+
+async def _untracked(worktree_path: str) -> list[str]:
+    rc, out, err = await capture(
+        ["git", "ls-files", "--others", "--exclude-standard", "-z"], worktree_path
+    )
+    if rc:
+        raise RuntimeError(os.fsdecode(err))
+    return [os.fsdecode(name) for name in out.split(b"\0") if name]
+
+
+def _fingerprint(root: pathlib.Path, tracked: bytes, names: list[str]) -> bytes | None:
+    # A timestamp alone is not evidence of an edit. Bound the work and require
+    # an agent message if the full untracked state cannot be compared.
+    if len(names) > 512:
+        return None
+    digest = hashlib.sha256(tracked)
+    remaining = 16 * 1024 * 1024
+    for name in names:
+        path = root / name
+        try:
+            info = path.lstat()
+            remaining -= info.st_size
+            if remaining < 0:
+                return None
+            if stat.S_ISLNK(info.st_mode):
+                data = os.fsencode(os.readlink(path))
+            elif stat.S_ISREG(info.st_mode):
+                with path.open("rb") as stream:
+                    data = stream.read(info.st_size + 1)
+                if len(data) != info.st_size:
+                    return None
+            else:
+                return None
+        except OSError:
+            return None
+        digest.update(os.fsencode(name) + b"\0")
+        digest.update(info.st_mode.to_bytes(4, "big"))
+        digest.update(hashlib.sha256(data).digest())
+    return digest.digest()
+
+
+async def worktree_fingerprint(worktree_path: str) -> bytes | None:
+    rc, tracked, err = await capture(
+        ["git", "diff", "--no-ext-diff", "--no-textconv", "--binary", "HEAD", "--"], worktree_path
+    )
+    if rc:
+        raise RuntimeError(os.fsdecode(err))
+    names = await _untracked(worktree_path)
+    return await asyncio.to_thread(_fingerprint, pathlib.Path(worktree_path), tracked, names)
+
+
 async def get_unified_diff(worktree_path: str, base_sha: str) -> tuple[str, str]:
-    """Return (stat_summary, unified_diff) comparing base_sha against current worktree state."""
+    """Return tracked changes and a bounded preview of untracked files."""
     if not pathlib.Path(worktree_path).exists():
         return ("", "")
     _, stat_out, _ = await _run_git(worktree_path, "diff", "--stat", base_sha)
     _, diff_out, _ = await _run_git(worktree_path, "diff", base_sha)
-    _, paths, _ = await _run_git(worktree_path, "ls-files", "--others", "--exclude-standard", "-z")
-    for name in filter(None, paths.split("\0")):
-        stat_out += f"\n  + {name}"
-        _, patch, _ = await _run_git(worktree_path, "diff", "--no-index", "--", "/dev/null", name)
+    names = await _untracked(worktree_path)
+    remaining = MAX_PREVIEW_BYTES
+    shown = 0
+    for name in names[:MAX_UNTRACKED_PREVIEWS]:
+        try:
+            info = (pathlib.Path(worktree_path) / name).lstat()
+        except OSError:
+            continue
+        if not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)) or info.st_size > remaining:
+            continue
+        rc, patch, _ = await _run_git(worktree_path, "diff", "--no-index", "--", "/dev/null", name)
+        if rc != 1:
+            continue
+        remaining -= info.st_size
+        shown += 1
+        stat_out += f"\n  + {os.fsencode(name).decode(errors='replace')}"
         diff_out += patch
+    if shown < len(names):
+        stat_out += f"\nPreview incomplete. Inspect {len(names) - shown} omitted untracked files in the worktree."
     return stat_out.strip(), diff_out
 
 

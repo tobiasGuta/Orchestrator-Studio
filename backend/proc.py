@@ -5,6 +5,8 @@ import contextlib
 import json
 import os
 import pathlib
+import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -19,6 +21,8 @@ async def spawn_cli_worker(
     cmd: list[str],
     cwd: str,
     env: dict[str, str],
+    *,
+    stdin: int = asyncio.subprocess.PIPE,
 ) -> asyncio.subprocess.Process:
     """Spawn a subprocess in its own process group with a 16 MiB StreamReader limit."""
     kwargs: dict[str, Any] = {}
@@ -31,7 +35,7 @@ async def spawn_cli_worker(
         *cmd,
         cwd=cwd,
         env=env,
-        stdin=asyncio.subprocess.PIPE,
+        stdin=stdin,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         limit=STREAM_LIMIT,
@@ -83,12 +87,33 @@ async def finish_worker(proc, stderr_task):
 async def capture(cmd, cwd=".", timeout=15):
     from .config import build_sanitized_env
 
-    proc = await spawn_cli_worker(list(cmd), cwd, build_sanitized_env())
+    # No input is sent. Give the child EOF at launch so a fast exit cannot
+    # race a write to an already closed stdin transport under uvloop.
+    proc = await spawn_cli_worker(
+        list(cmd), cwd, build_sanitized_env(), stdin=asyncio.subprocess.DEVNULL
+    )
     try:
-        out, err = await asyncio.wait_for(proc.communicate(b""), timeout)
+        out, err = await asyncio.wait_for(proc.communicate(), timeout)
         return proc.returncode, out, err
     finally:
         await reap_process_group(proc)
+
+
+def _matches_worker(argv: list[bytes], binary: str) -> bool:
+    if not argv:
+        return False
+    name = os.path.basename(binary)
+    program = os.path.basename(os.fsdecode(argv[0]))
+    if program == name:
+        return True
+    if name != "codex":
+        return False
+    if program in {"node", "nodejs"} and len(argv) > 1:
+        # Only accept the configured npm entry point, never a repo-local codex.js.
+        installed = shutil.which(binary)
+        script = pathlib.Path(os.fsdecode(argv[1]))
+        return bool(installed and script.is_absolute() and script.samefile(installed))
+    return bool(re.fullmatch(r"codex-(?:x86_64|aarch64)-unknown-linux-(?:gnu|musl)", program))
 
 
 def kill_orphan_pgid(pgid, binary, worktree):
@@ -101,7 +126,7 @@ def kill_orphan_pgid(pgid, binary, worktree):
         if (
             os.getpgid(pgid) == pgid
             and (root / "cwd").resolve() == pathlib.Path(worktree).resolve()
-            and any(os.path.basename(os.fsdecode(a)) == os.path.basename(binary) for a in argv[:2])
+            and _matches_worker(argv, binary)
         ):
             os.killpg(pgid, signal.SIGTERM)
     except OSError:

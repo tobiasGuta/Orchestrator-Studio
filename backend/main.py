@@ -58,6 +58,7 @@ class WebSocketHub:
             await self.disconnect(ws)
 
 
+config_lock = asyncio.Lock()
 cfg: OrchestratorConfig = load_config()
 db = StateDB(get_project_root() / "data" / "orchestrator.sqlite3")
 quota_monitor = QuotaMonitor(cfg)
@@ -227,15 +228,20 @@ async def get_config():
 @app.put("/api/config")
 async def update_config(new_cfg: OrchestratorConfig):
     global cfg
-    if (new_cfg.server, new_cfg.providers, new_cfg.version) != (cfg.server, cfg.providers, cfg.version):
-        raise HTTPException(403, "Server and provider settings are read-only")
-    yaml_text = save_config(new_cfg)
-    cfg = new_cfg
-    engine.reload_config(cfg)
-    await ws_hub.broadcast(
-        {"type": "config_updated", "config": cfg.model_dump(mode="json"), "yaml": yaml_text}
-    )
-    return {"config": cfg.model_dump(mode="json"), "yaml": yaml_text}
+    async with config_lock:
+        if (new_cfg.server, new_cfg.providers, new_cfg.version) != (
+            cfg.server,
+            cfg.providers,
+            cfg.version,
+        ):
+            raise HTTPException(403, "Server and provider settings are read-only")
+        yaml_text = save_config(new_cfg)
+        cfg = new_cfg
+        engine.reload_config(cfg)
+        await ws_hub.broadcast(
+            {"type": "config_updated", "config": cfg.model_dump(mode="json"), "yaml": yaml_text}
+        )
+        return {"config": new_cfg.model_dump(mode="json"), "yaml": yaml_text}
 
 
 @app.get("/api/quota")
@@ -269,11 +275,13 @@ async def create_run(req: LaunchRunRequest):
         raise HTTPException(status_code=400, detail="Goal must not be empty.")
     if req.profile is not None and req.profile not in cfg.profiles:
         raise HTTPException(400, "Unknown profile. Refresh the saved profiles.")
+    try:
+        repo_path = str(Path(req.repo_path).expanduser())
+    except RuntimeError as exc:
+        raise HTTPException(400, "Cannot expand repository path") from exc
     run = await engine.launch_run(
         profile=req.profile,
-        repo_path=str(Path(req.repo_path).expanduser())
-        if req.repo_path.startswith("~/")
-        else req.repo_path,
+        repo_path=repo_path,
         goal=req.goal.strip(),
         simulate=req.simulate,
         require_approval=req.require_approval,

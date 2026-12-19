@@ -834,8 +834,14 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
       function onRoleChange(roleName, field, val) {
         const r = state.config.roles[roleName];
         if (field === "provider") {
+          const model = state.providerModels[val]?.[0];
+          if (!model || !state.catalog[model]?.length) {
+            renderRoles();
+            alert("No models available for this provider. Recheck setup before changing providers.");
+            return;
+          }
           r.provider = val;
-          r.model = state.providerModels[val][0];
+          r.model = model;
           const allowed = state.catalog[r.model] || ["low", "medium", "high"];
           if (!allowed.includes(r.effort)) r.effort = allowed[0];
           r.escalate_to = (r.escalate_to || []).filter((x) => allowed.includes(x));

@@ -157,7 +157,8 @@ def fake_cli(monkeypatch, module, source):
         ({"status": "SUCCESS"}, "SUCCESS"),
     ],
 )
-def test_planner_stream(monkeypatch, tmp_path, result, status):
+@pytest.mark.parametrize("diagnostic", [False, True])
+def test_planner_stream(monkeypatch, tmp_path, result, status, diagnostic):
     monkeypatch.setattr(antigravity, "check_antigravity_zero_overage", lambda: (True, []))
     frame = json.dumps(
         {
@@ -165,7 +166,12 @@ def test_planner_stream(monkeypatch, tmp_path, result, status):
             "result": {"structured_output": {"summary": "plan"}, "conversation_id": "sid", **result},
         }
     )
-    fake_cli(monkeypatch, antigravity, f"import sys;sys.stdin.read();print({frame!r})")
+    warning = 'AGY_ERROR: {"status":"UNAVAILABLE"}' if diagnostic else ""
+    fake_cli(
+        monkeypatch,
+        antigravity,
+        f"import sys;sys.stdin.read();print({warning!r}, file=sys.stderr);print({frame!r})",
+    )
     adapter = antigravity.AntigravityAdapter(load_config(), tmp_path)
     session = AsyncMock()
     outcome = asyncio.run(
@@ -263,6 +269,7 @@ def test_resident_exit_and_merge(orch, repo, monkeypatch, exit_code, expected):
         ]
         source = f"""import sys
 sys.stdin.readline()
+print('AGY_ERROR: {{"status":"UNAVAILABLE"}}' if {exit_code} == 0 else '', file=sys.stderr)
 print({json.dumps(frames[0])!r},flush=True)
 open('added.txt','w').write('work')
 print({json.dumps(frames[1])!r},flush=True)
@@ -508,15 +515,15 @@ def test_discovery_cache_protects_codex(tmp_path, monkeypatch):
     assert "none" not in config.MODEL_EFFORT_CATALOG["gpt-6.3-astra"]
 
 
-@pytest.mark.parametrize("valid", [True, False])
-def test_codex_schema_uses_final_message(monkeypatch, repo, valid):
+@pytest.mark.parametrize("invalid", [None, "invalid final reply", "null", "[]", "42", '"text"'])
+def test_codex_schema_uses_final_message(monkeypatch, repo, invalid):
+    valid = invalid is None
     plan = {"summary": "Fix totals", "tasks": [task()]}
     messages = ["Checking files", json.dumps(plan)]
     if not valid:
-        messages.append("invalid final reply")
+        messages.append(invalid)
     frames = [
-        {"type": "item.completed", "item": {"type": "agent_message", "text": text}}
-        for text in messages
+        {"type": "item.completed", "item": {"type": "agent_message", "text": text}} for text in messages
     ]
     frames.append({"type": "turn.completed"})
     output = "\n".join(json.dumps(frame) for frame in frames)
@@ -524,10 +531,152 @@ def test_codex_schema_uses_final_message(monkeypatch, repo, valid):
     adapter = codex.CodexAdapter(load_config())
     result = asyncio.run(
         adapter.execute_step(
-            "r", "s", str(repo), "gpt-6.3-astra", "high", "read-only", "plan", None,
-            AsyncMock(), AsyncMock(), output_schema_path=get_project_root() / "plan.schema.json",
+            "r",
+            "s",
+            str(repo),
+            "gpt-6.3-astra",
+            "high",
+            "read-only",
+            "plan",
+            None,
+            AsyncMock(),
+            AsyncMock(),
+            output_schema_path=get_project_root() / "plan.schema.json",
         )
     )
     assert result.status == ("SUCCESS" if valid else "HARD_ERROR")
     if valid:
         assert result.structured_output == plan
+
+
+def test_capture_fast_exit_under_uvloop(monkeypatch):
+    from backend import proc
+
+    uvloop = pytest.importorskip("uvloop")
+
+    async def already_exited(*args, **kwargs):
+        child = await spawn_cli_worker(*args, **kwargs)
+        await child.wait()  # Git can finish before capture starts reading.
+        return child
+
+    monkeypatch.setattr(proc, "spawn_cli_worker", already_exited)
+    with asyncio.Runner(loop_factory=uvloop.new_event_loop) as runner:
+        rc, out, err = runner.run(proc.capture(["git", "--version"]))
+    assert rc == 0 and out.startswith(b"git version") and not err
+
+
+def test_capture_provides_eof_without_input():
+    from backend.proc import capture
+
+    cmd = [sys.executable, "-c", "import sys; print(sys.stdin.read()); sys.exit(7)"]
+    rc, out, _ = asyncio.run(capture(cmd, timeout=5))
+    assert rc == 7 and out.strip() == b""
+
+
+def test_concurrent_reader_quota_checkpoints(orch, repo, monkeypatch):
+    async def run():
+        orch.cfg.roles["boilerplate"].sandbox = "read-only"
+        orch.db.create_run("parallel", str(repo), "goal", False, False)
+        orch.db.update_run("parallel", worktree_path=str(repo), status="RUNNING")
+        orch._insert_plan_steps("parallel", [task(), task(id="t2", role="security_review")], False)
+        (repo / "stray.txt").write_text("pending")
+        orch.quota.get_quota.return_value = report(0)
+        checkpoint = engine.checkpoint_wip
+        active = False
+        commits = []
+
+        async def observed(*args):
+            nonlocal active
+            assert not active
+            active = True
+            await asyncio.sleep(0)
+            commits.append(await checkpoint(*args))
+            active = False
+            return commits[-1]
+
+        monkeypatch.setattr(engine, "checkpoint_wip", observed)
+        await orch._execute_dag("parallel")
+        result = orch.db.get_run("parallel")
+        assert result["status"] == "PAUSED_QUOTA"
+        assert result["wip_commit_sha"] and commits == [result["wip_commit_sha"]] * 2
+        assert subprocess.check_output(["git", "show", "HEAD:stray.txt"], cwd=repo) == b"pending"
+
+    asyncio.run(run())
+
+
+def test_retry_prompt_after_verified_shutdown(orch):
+    run = {"wip_commit_sha": "abc"}
+    step = dict(task(), attempt=2, verify_output="3 passed", last_error_hash=None)
+    assert "failed" not in orch._build_step_prompt(run, step, "sid")
+    step.update(verify_output="1 failed", last_error_hash="error")
+    assert "Verification command" in orch._build_step_prompt(run, step, "sid")
+
+
+def test_worker_identity(monkeypatch, tmp_path):
+    from backend import proc
+
+    installed = tmp_path / "codex.js"
+    installed.touch()
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "codex.js").touch()
+    monkeypatch.setattr(proc.shutil, "which", lambda _: str(installed))
+    assert proc._matches_worker([b"/usr/bin/node", bytes(installed)], "codex")
+    assert proc._matches_worker([b"/opt/codex-x86_64-unknown-linux-gnu"], "codex")
+    assert not proc._matches_worker([b"node", bytes(other / "codex.js")], "codex")
+    assert not proc._matches_worker([b"codex-helper"], "codex")
+    assert not proc._matches_worker([b"echo", b"codex"], "codex")
+
+
+def test_model_cache_replace_failure(tmp_path, monkeypatch):
+    from backend import config
+
+    monkeypatch.setattr(config, "get_project_root", lambda: tmp_path)
+    config.remember_models({"old-model": ["high"]})
+    target = tmp_path / "data" / "agy-models.json"
+
+    def fail(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(config.os, "replace", fail)
+    with pytest.raises(OSError):
+        config.remember_models({"new-model": ["low"]})
+    assert json.loads(target.read_text()) == {"old-model": ["high"]}
+    assert list(target.parent.iterdir()) == [target]
+
+
+def test_bounded_untracked_diff_and_fingerprint(repo, monkeypatch):
+    from backend import worktree
+
+    async def run():
+        monkeypatch.setattr(worktree, "MAX_UNTRACKED_PREVIEWS", 2)
+        for i in range(5):
+            (repo / str(i)).write_text("abc")
+        before = await worktree.worktree_fingerprint(str(repo))
+        stat, patch = await get_unified_diff(str(repo), "HEAD")
+        assert "3 omitted" in stat and patch.count("diff --git") == 2
+        (repo / "4").touch()
+        assert before == await worktree.worktree_fingerprint(str(repo))
+        (repo / "4").write_text("xyz")
+        assert before != await worktree.worktree_fingerprint(str(repo))
+
+    asyncio.run(run())
+
+
+def test_closed_worker_needs_confirmed_exit(tmp_path):
+    worker = antigravity.AgyResidentWorker(
+        "agy", "gemini-4-neon", "high", "read-only", False, str(tmp_path), "log"
+    )
+    for code, expected in [(0, "SUCCESS"), (None, "HARD_ERROR")]:
+        result = asyncio.run(worker.finish(WorkerOutcome("SUCCESS", exit_code=code)))
+        assert result.status == expected
+
+
+def test_missing_snapshot_role_label(orch):
+    snapshot = orch.cfg.snapshot()
+    orch.db.create_run("old", ".", "goal", True, True, profile=snapshot)
+    orch._insert_plan_steps("old", [task()], True)
+    del snapshot["roles"]["boilerplate"]
+    with orch.db.tx() as conn:
+        conn.execute("UPDATE run_profiles SET snapshot=? WHERE run_id='old'", (json.dumps(snapshot),))
+    assert orch.db.get_run("old")["steps"][0]["role_name"] == "boilerplate"
