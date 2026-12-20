@@ -1039,10 +1039,12 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
         await api(`/api/runs/${state.activeRun.id}/cancel`, { method: "POST" });
       }
 
-      async function mergeRun() {
+      async function mergeRun(squash = false) {
         if (!state.activeRun) return;
         try {
-          const res = await api(`/api/runs/${state.activeRun.id}/merge`, { method: "POST" });
+          const run = state.activeRun;
+          if (!run.simulate && !confirm(`${squash ? "Squash" : "Merge"} ${run.branch_name} into ${run.base_branch || "(unrecorded branch)"}? Review the Diff warnings first.`)) return;
+          const res = await api(`/api/runs/${run.id}/merge?squash=${squash}`, { method: "POST" });
           alert(res.message);
         } catch (e) {
           alert("Merge failed: " + e.message);
@@ -1063,7 +1065,7 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
           actions.push(`<button class="sm warn" data-action="resumeRun">Verify Quota &amp; Resume</button>`);
         }
         if (r.status === "SUCCEEDED") {
-          actions.push(`<button class="sm ok" data-action="mergeRun">Merge Branch</button>`);
+          actions.push(`<button class="sm ok" data-action="mergeRun">Merge Branch</button><button class="sm" data-action="squashRun">Squash Merge</button>`);
         }
         if (!["SUCCEEDED", "FAILED"].includes(r.status)) {
           actions.push(`<button class="sm err" data-action="cancelRun">Cancel</button>`);
@@ -1733,7 +1735,8 @@ ${s.verify_output}`
         launchRun,
         approveRun,
         resumeRun,
-        mergeRun,
+        mergeRun: () => mergeRun(false),
+        squashRun: () => mergeRun(true),
         cancelRun,
       };
       document.addEventListener("change", ({ target }) => {

@@ -290,7 +290,7 @@
       </p>
       <p>
         Studio accepts <code>pytest</code>, <code>pytest -q</code>, <code>python3 -m pytest</code>,
-        <code>npm test</code> or <code>cargo test</code> for that step. Even with Require approval off,
+        <code>npm test</code> or <code>cargo test</code>. A configured <code>studio-test</code> runner uses the exact project arguments shown at approval. Even with Require approval off,
         planned host commands need approval.
       </p>
       <h3>Before Merge Branch</h3>
@@ -308,8 +308,9 @@
         </li>
         <li>
           In the original checkout, confirm the current branch and working tree with
-          <code>git status -sb</code>. <b>Merge Branch</b> merges into the branch checked out there. It does
-          not push to a remote. Run the checks again after merging.
+          <code>git status -sb</code>. Return to the clean launch branch and inspect file warnings in <b>Diff</b>.
+          <b>Merge Branch</b> keeps checkpoint history. <b>Squash Merge</b> creates one local commit.
+          Run the checks again after merging.
         </li>
       </ol>
     </article>

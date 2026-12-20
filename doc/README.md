@@ -4,7 +4,7 @@ Start with [setup](setup.md), then [run a project](runs.md). To practice quota r
 
 ## Which guide applies?
 
-The main guides describe the implementation at [5c424c0](https://github.com/tobiasGuta/Orchestrator-Studio/commit/5c424c01bc6902cc19945acaf12a944cccf0e134). Some builds have additional controls. Check the running server's [OpenAPI schema](http://127.0.0.1:8765/openapi.json) or **Role settings** before relying on them.
+The main guides describe the code shipped alongside this handbook. Some builds have additional controls. Check the running server's [OpenAPI schema](http://127.0.0.1:8765/openapi.json) or **Role settings** before relying on them.
 
 | If you see… | Follow |
 | --- | --- |

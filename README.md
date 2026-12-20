@@ -26,7 +26,7 @@ Dry runs store history and simulate agent work, usage and changes. They don't st
 
 Follow the [setup and subscription checks](doc/setup.md) first. In the baseline configuration, **Default** is read-only and **Coding** pairs an Antigravity planner with a Codex writer and a read-only Codex reviewer. Check **Team overview** for the actual permissions in your saved profiles. Use an absolute path to a trusted Git checkout with at least one commit. Live planning uses quota before you approve the plan.
 
-**Keep Studio on `127.0.0.1`.** Approved verification commands run repository code on your machine, outside the agent sandbox. Check the command output, reviewer findings and actual Git diff before merging. Studio merges locally into the branch currently checked out in the original repository.
+**Keep Studio on `127.0.0.1`.** Approved verification commands run repository code on your machine, outside the agent sandbox. Check the command output, reviewer findings and actual Git diff before merging. Studio checks the original branch before merging. Choose **Merge Branch** to retain checkpoints or **Squash Merge** to make one local commit. See [file warnings and merge checks](doc/runs.md#decide-whether-to-merge).
 
 ## Documentation
 
@@ -34,6 +34,7 @@ Follow the [setup and subscription checks](doc/setup.md) first. In the baseline 
 | --- | --- |
 | Install Studio, sign in and check readiness | [Setup](doc/setup.md) |
 | Plan work, approve commands, review results and merge | [Running a project](doc/runs.md) |
+| Use a project virtual environment or a different test tool | [Trusted project runners](doc/configuration.md#trusted-project-runners) |
 | Choose models, build a team or tune retry limits | [Configuration reference](doc/configuration.md) |
 | Diagnose pauses, recover work or clean up disk space | [Operations and troubleshooting](doc/operations.md) |
 | Automate runs and follow events | [HTTP and WebSocket API](doc/api.md) |

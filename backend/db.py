@@ -197,6 +197,8 @@ class StateDB:
         with self.tx() as conn:
             if not any(row["name"] == "display_name" for row in conn.execute("PRAGMA table_info(runs)")):
                 conn.execute("ALTER TABLE runs ADD COLUMN display_name TEXT")
+            if not any(row["name"] == "base_branch" for row in conn.execute("PRAGMA table_info(runs)")):
+                conn.execute("ALTER TABLE runs ADD COLUMN base_branch TEXT")
 
     def delete_history(self, run_id: str) -> bool:
         with self.tx() as conn:
@@ -215,15 +217,16 @@ class StateDB:
         simulate: bool,
         require_approval: bool,
         profile: dict | None = None,
+        base_branch: str | None = None,
     ) -> dict[str, Any]:
         now = utc_now_iso()
         with self.tx() as conn:
             conn.execute(
                 """
-                INSERT INTO runs (id, repo_path, goal, status, simulate, require_approval, created_at, updated_at)
-                VALUES (?, ?, ?, 'QUEUED', ?, ?, ?, ?)
+                INSERT INTO runs (id, repo_path, goal, status, simulate, require_approval, created_at, updated_at, base_branch)
+                VALUES (?, ?, ?, 'QUEUED', ?, ?, ?, ?, ?)
                 """,
-                (run_id, repo_path, goal, int(simulate), int(require_approval), now, now),
+                (run_id, repo_path, goal, int(simulate), int(require_approval), now, now, base_branch),
             )
             if profile:
                 conn.execute("INSERT INTO run_profiles VALUES (?, ?)", (run_id, json.dumps(profile)))
@@ -237,6 +240,7 @@ class StateDB:
             "status",
             "worktree_path",
             "branch_name",
+            "base_branch",
             "base_sha",
             "wip_commit_sha",
             "plan_summary",
@@ -566,6 +570,14 @@ class StateDB:
                 (run_id,),
             ).fetchone()
             return bool(row and json.loads(row[0]).get("commands", {}).get(step_id) == command)
+
+    def file_warnings(self, run_id: str) -> list[dict]:
+        with self.read() as conn:
+            rows = conn.execute(
+                "SELECT payload_json FROM events WHERE run_id=? AND kind='file_warning' ORDER BY id",
+                (run_id,),
+            )
+            return [json.loads(row[0]) for row in rows]
 
     def list_events(self, run_id: str, limit: int = 300) -> list[dict[str, Any]]:
         with self.read() as conn:

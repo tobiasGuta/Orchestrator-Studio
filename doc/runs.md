@@ -53,7 +53,9 @@ A valid plan for the bundled Coding profile could look like this.
 
 Studio adds the profile's enabled worker IDs to the [schema](../plan.schema.json). Plans contain 1–8 tasks. IDs must be unique and match `t` followed by digits. All dependencies must exist, and the graph must be acyclic. Include every field shown. Extra fields are rejected. The planner produces this JSON internally. The launch API takes a goal.
 
-Check that the reviewer depends on all the work it should inspect. A dependency orders tasks. It does not automatically pass the preceding worker's full transcript to the next worker. They share the worktree. Target paths guide the prompt and do not restrict writes to those files.
+Check that the reviewer depends on all the work it should inspect. Tasks share the worktree. A successful read-only task also passes a JSON excerpt of its final output to each direct dependent, including across providers. The prompt labels these reports as untrusted data and includes the task, role and truncation flag. Each encoded excerpt is capped at 1,500 characters. Put important findings first. Full transcripts and writer output stay out of this handoff.
+
+Use exact repository-relative paths in `target_files`. Studio checks pending tracked and nonignored untracked changes against a nonempty list before host verification and on a worker quota pause. An empty list leaves scope unspecified. Directory prefixes and globs have no special meaning. A mismatch produces a warning. It does not block the worker or its checkpoint.
 
 ## Approve and verify
 
@@ -67,6 +69,7 @@ Read the goal, role, model, effort, permissions, dependencies and test command f
 | `pytest`, `pytest -q`, `python3 -m pytest` | Run the indicated Python test command. |
 | `npm test` | Run the project's npm test script. |
 | `cargo test` | Run the Rust tests. |
+| `studio-test` | Use the [trusted runner](configuration.md#trusted-project-runners) for the original repository. Inspect the expanded arguments at approval. |
 
 These fixed commands execute **on the host** in the run worktree with a 300-second timeout. Even read-only workers can have a host command. Test scripts and plugins can read local data, use the network or modify files. Only approve commands for trusted projects. Agent tools inside a worker are governed separately by its CLI permissions.
 
@@ -101,7 +104,14 @@ git -C "$worktree_path" diff "$base_sha"
 
 Check the source branch and `wip_commit_sha`, the full diff and the destination branch. Keep the original checkout clean. If it has moved since planning, evaluate the intervening changes and retest before integrating.
 
-**Merge Branch** uses a local `git merge --no-ff` in the original checkout. It targets the branch checked out there at merge time, which might differ from the branch you started on. Studio checks the task branch, cleanliness and recorded checkpoint. It does not push or remove the task worktree. If Git reports a conflict, inspect the original checkout's status before doing anything else.
+Review **Diff** for file warnings. Before checkpointing, Studio reports nonignored untracked files, including legitimate new source files. Each warning shows the count and up to 32 names. Warnings persist even if a later repair removes a file. They do not filter `git add -A`. Keep secrets out of the worktree and update project ignore rules before starting.
+
+Studio records the original branch as `base_branch` at live launch. Both merge options require a clean original checkout on that branch and a clean task worktree on the expected branch at the recorded checkpoint. Return to the original branch if you switched. Detached launches and older runs without a recorded branch cannot merge through Studio. Review the changes manually or launch a new run.
+
+- **Merge Branch** uses `git merge --no-ff` and keeps the task's checkpoint history.
+- **Squash Merge** runs `git merge --squash` followed by a normal commit. It brings the final changes into the destination as one commit. It leaves intermediate history on the task branch. It cannot remove unwanted files still present in the final change.
+
+Neither action pushes or removes the worktree. Avoid concurrent Git operations during a merge. A conflict or failed commit can leave changes in the original checkout. Inspect `git status` and the index before proceeding.
 
 ## History actions
 

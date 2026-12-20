@@ -43,7 +43,7 @@ Compare the recorded branch and checkpoint with Git before resuming. The baselin
 | Tests fail only in Studio | Check the peer worktree, server PATH, ignored fixtures and project dependencies. Look for a removed test, skip marker, timeout or loop guard in Verification. |
 | Empty output or denied actions | Inspect the worker error and role permissions. An empty result can fail even after an exit code of zero. Replan if the requested task needs a different role. |
 | Missing or changed worktree | Use `git worktree list --porcelain` from the original repository and compare the recorded path, branch and HEAD. Preserve unexpected work before attempting repairs. |
-| Merge fails | Check both checkouts, checkpoint SHA, destination branch, Git identity and any pending conflict. In preview builds, refresh [merge blockers](preview.md#decide-what-to-do-after-a-run). |
+| Merge fails | Check both checkouts, checkpoint SHA, the launch branch, Git identity and any pending conflict. A failed squash commit can leave staged changes. In preview builds, refresh [merge blockers](preview.md#decide-what-to-do-after-a-run). |
 | History looks incomplete | The API lists 30 recent runs. Use the saved run ID to fetch details. After a socket disconnect, reload the selected run. |
 
 ## Backups and cleanup
@@ -68,4 +68,4 @@ git -C "$repo_path" worktree remove "$worktree_path"
 git -C "$repo_path" branch -d "$branch_name"
 ```
 
-If Git refuses, inspect the reason. Avoid forcing removal. Deleting history in Studio leaves Git objects, CLI transcripts and worker logs on disk. Follow each CLI's retention controls only after checking that no session is needed for recovery.
+After a squash, Git may still consider the task branch unmerged because its commits are absent from the destination history. If Git refuses, inspect the reason. Avoid forcing removal. Deleting history in Studio leaves Git objects, CLI transcripts and worker logs on disk. Follow each CLI's retention controls only after checking that no session is needed for recovery.

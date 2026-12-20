@@ -158,7 +158,7 @@ class RoleConfig(BaseModel):
     provider: Literal["antigravity", "openai"]
     model: str
     effort: str
-    sandbox: Literal["read-only", "workspace-write"] = "workspace-write"
+    sandbox: Literal["read-only", "workspace-write"] = "read-only"
     escalate_to: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")

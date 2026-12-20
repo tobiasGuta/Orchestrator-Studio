@@ -47,8 +47,8 @@ Paths below include `/api`. Replace `{id}` with the run ID.
 | `POST /api/runs/{id}/approve` | Approve pending tasks and exact commands. Returns the run. |
 | `POST /api/runs/{id}/resume` | No body. Recheck paused steps or resume recovered work. Inspect the returned status, which may still be paused. |
 | `POST /api/runs/{id}/cancel` | No body. Stops active work. Cancellation appears as `FAILED` with a cancellation event. |
-| `GET /api/runs/{id}/diff` | `stat` and `diff` strings relative to the original baseline. Sample data for simulations. |
-| `POST /api/runs/{id}/merge` | Explicit local merge after human review. The baseline accepts a bodyless request on success and simulates merges for dry runs. [Preview builds](preview.md#api-extensions) reject dry merges and can require a checkpoint and revision. |
+| `GET /api/runs/{id}/diff` | `stat` and `diff` strings relative to the original baseline. Live diffs with a worktree include historical `warnings` and their messages in `stat`. Simulations return sample data. |
+| `POST /api/runs/{id}/merge` | Merge into the recorded `run.base_branch` after human review. Append `?squash=true` for one commit. A dirty or mismatched destination returns 409. The baseline accepts a bodyless request on success and simulates merges for dry runs. [Preview builds](preview.md#api-extensions) reject dry merges and can require a checkpoint and revision. |
 
 ## Launch fields
 
@@ -63,7 +63,7 @@ Paths below include `/api`. Replace `{id}` with the run ID.
 
 ## Approve a plan
 
-While the run is `AWAITING_APPROVAL`, read `run.steps` in returned order. Review each pending task. For a live plan, collect the non-null commands of pending steps in that order, preserving duplicates. Ask the operator about every command including its retries. Do not approve based only on a recognized command name.
+While the run is `AWAITING_APPROVAL`, read `run.steps` in returned order. Review each pending task. For a live plan, collect the non-null commands of pending steps in that order, preserving duplicates. Ask the operator about every command including its retries. For a [project runner](configuration.md#trusted-project-runners), send the entire returned `verify_cmd` string, including the JSON argument list after `studio-test`. The alias alone cannot approve a command.
 
 For the [example plan](runs.md#read-the-plan), an operator raising the writer to high effort and permitting one host command would submit
 
@@ -89,7 +89,7 @@ Connect to `ws://127.0.0.1:8765/ws` from Studio with Origin `http://127.0.0.1:87
 | `config_updated` | Saved `config` and `yaml` |
 | `run_deleted` | `run_id` to remove from local history |
 
-Typical event kinds include `worktree_ready`, `plan_generated`, `plan_approved`, `step_dispatched`, `worker_init`, `verification_result`, `paused_quota`, `run_resumed` and `run_error`. After reconnecting, fetch run details and deduplicate by event ID. The socket does not replay all events. A timeline can include older attempt boundaries beyond the event window.
+Typical event kinds include `worktree_ready`, `plan_generated`, `plan_approved`, `step_dispatched`, `worker_init`, `verification_result`, `file_warning`, `paused_quota`, `run_resumed` and `run_error`. After reconnecting, fetch run details and deduplicate by event ID. The socket does not replay all events. A timeline can include older attempt boundaries beyond the event window.
 
 ## Handling errors
 

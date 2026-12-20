@@ -397,11 +397,14 @@ async def get_run_diff(run_id: str):
     if not wt or not base:
         return {"stat": "", "diff": ""}
     stat, diff = await get_unified_diff(wt, base)
-    return {"stat": stat, "diff": diff}
+    warnings = db.file_warnings(run_id)
+    if warnings:
+        stat = "\n".join(item["message"] for item in warnings) + "\n" + stat
+    return {"stat": stat, "diff": diff, "warnings": warnings}
 
 
 @app.post("/api/runs/{run_id}/merge")
-async def merge_run(run_id: str):
+async def merge_run(run_id: str, squash: bool = False):
     run = db.get_run(run_id)
     if not run:
         raise HTTPException(status_code=404, detail="Run not found")
@@ -412,13 +415,18 @@ async def merge_run(run_id: str):
         return {"ok": True, "message": "Simulated merge completed."}
     try:
         ok, msg = await merge_worktree_to_main(
-            run["repo_path"], run["branch_name"], run["worktree_path"], run.get("wip_commit_sha")
+            run["repo_path"],
+            run["branch_name"],
+            run["worktree_path"],
+            run.get("wip_commit_sha"),
+            base_branch=run["base_branch"] or "",
+            squash=squash,
         )
     except (OSError, RuntimeError, TypeError) as exc:
         raise HTTPException(409, str(exc)) from exc
     if not ok:
         raise HTTPException(status_code=409, detail=msg)
-    await engine.emit(run_id, "run_merged", {"branch": run["branch_name"]})
+    await engine.emit(run_id, "run_merged", {"branch": run["branch_name"], "squash": squash})
     return {"ok": True, "message": msg}
 
 

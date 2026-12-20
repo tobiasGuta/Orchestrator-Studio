@@ -412,3 +412,57 @@ def test_dashboard_revalidates_styles(isolated_client):
     cached = isolated_client.get("/assets/team.css", headers={"If-None-Match": css.headers["etag"]})
     assert cached.status_code == 304
     assert cached.headers["cache-control"] == "no-cache"
+
+
+def test_merge_api_pins_branch_and_squashes(isolated_client, tmp_path):
+    client = isolated_client
+    client.headers["host"] = "localhost:8765"
+    db = client.app.state.test_db
+    repo = tmp_path / "source"
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=repo).decode().strip()
+
+    git("init", "-b", "main")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.org")
+    git("commit", "--allow-empty", "-m", "initial")
+    info = asyncio.run(create_peer_worktree(str(repo), "feature"))
+    (pathlib.Path(info.worktree_path) / "result").write_text("ready")
+    sha = asyncio.run(checkpoint_wip(info.worktree_path, "checkpoint"))
+    db.create_run("feature", str(repo), "implement", False, False, base_branch=info.base_branch)
+    db.create_step(
+        dict(
+            id="feature:t1",
+            run_id="feature",
+            task_id="t1",
+            title="write",
+            role="writer",
+            provider="openai",
+            model="gpt-6.3-astra",
+            effort="high",
+            base_effort="high",
+            sandbox="workspace-write",
+            status="SUCCEEDED",
+            goal="write",
+        )
+    )
+    db.update_run(
+        "feature",
+        status="SUCCEEDED",
+        base_sha=info.base_sha,
+        wip_commit_sha=sha,
+        worktree_path=info.worktree_path,
+        branch_name=info.branch_name,
+    )
+    db.record_event("feature", "file_warning", {"message": "Check result"})
+    url = "/api/runs/feature"
+    diff = client.get(url + "/diff").json()
+    assert "Check result" in diff["stat"] and diff["warnings"]
+    git("switch", "-c", "other")
+    assert client.post(url + "/merge").status_code == 409
+    git("switch", "main")
+    assert client.post(url + "/merge?squash=true").status_code == 200
+    assert (repo / "result").read_text() == "ready"
+    assert sha not in git("rev-list", "HEAD").splitlines()

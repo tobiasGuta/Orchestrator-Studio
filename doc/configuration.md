@@ -57,7 +57,7 @@ python -c 'from pathlib import Path; from backend.config import load_config; pri
 | Profile `name`, `planner`, `workers` | Name of 1–64 characters, one planner ID and an ordered list of unique worker IDs. No overlap with the planner. |
 | Role `name`, `description`, `instructions` | Optional strings up to 64, 500 and 8,000 characters respectively. The planner sees worker names, descriptions and sandboxes. |
 | `enabled` | Defaults to true. A disabled role cannot plan. |
-| `sandbox` | `read-only` or `workspace-write`. The backend default when omitted is **workspace-write**. |
+| `sandbox` | `read-only` or `workspace-write`. Omitting this field defaults to **read-only**, including in YAML and API requests. Explicitly set `workspace-write` for writers. |
 | `provider`, `model`, `effort` | Required compatible combination. Use `antigravity` or `openai`. |
 | `escalate_to` | Optional list of supported, strictly increasing efforts above the starting effort. Default `[]`. |
 
@@ -75,6 +75,25 @@ Both provider blocks accept `binary`, `min_version`, `transport`, `keep_session_
 Keep Antigravity's `enable_sandbox: true` and required `enforce_no_overage_credits: true`. Warm Antigravity sessions can serve repair turns with the same settings. Codex launches a process per turn and resumes by thread ID even with the warm setting enabled.
 
 On startup and health recheck, Studio runs `agy models`, separates model names from effort suffixes and caches discovered combinations in `data/agy-models.json`. The health response lists `provider_models` and `model_catalog`. Cached and built-in entries help restore pins offline. Confirm current availability with the provider before live use.
+
+## Trusted project runners
+
+Use a project runner when the built-in commands would select the wrong interpreter or test tool. In the home directory of the account running Studio, create `~/.config/orchestrator-studio/runners.json`. Keep this operator-owned file outside the projects you run. The keys are absolute, resolved Git roots of the **original checkouts**. Each value is one argument list.
+
+```json
+{
+  "/home/alex/parser": ["/home/alex/parser/.venv/bin/python", "-m", "pytest", "-q"],
+  "/home/alex/service": ["/usr/local/go/bin/go", "test", "./..."],
+  "/home/alex/library": ["/usr/bin/mvn", "test"]
+}
+```
+
+1. Replace the paths with your own. Use an absolute executable and 1–64 nonempty printable strings in total. The JSON-encoded list must fit in 4,096 characters. Studio runs these arguments directly without shell expansion. It ignores runner files in the project and worktree.
+2. Ask the planner to use `studio-test` for verification. This alias is available only for an exact project match. The built-in commands remain available. A dry run uses synthetic checks.
+3. At approval, inspect the expanded argument list. Studio binds approval to that list and checks the mapping again before each host invocation. Changing or removing the mapping invalidates that command. Replan and approve again.
+4. Inspect **Verification**. The command runs in the peer worktree with the same timeout and repair budget as built-in checks. A nonzero result can trigger another attempt at the next configured effort.
+
+The Python example selects the existing environment's interpreter without activating it or installing packages. Make sure imports and editable installs actually exercise the peer checkout. Use tools you control. Approval covers argument text, not the contents of executables or test scripts. Host commands can run arbitrary project code. Never put credentials in arguments, which appear in history and output.
 
 ## Policy
 

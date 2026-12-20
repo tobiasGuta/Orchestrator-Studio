@@ -17,6 +17,21 @@ class WorktreeInfo:
     worktree_path: str
     branch_name: str
     base_sha: str
+    base_branch: str
+
+
+async def current_branch(repo: str) -> str:
+    rc, ref, _ = await _run_git(repo, "symbolic-ref", "--quiet", "HEAD")
+    return ref.strip().removeprefix("refs/heads/") if rc == 0 and ref.startswith("refs/heads/") else ""
+
+
+async def pending_paths(path: str) -> tuple[list[str], list[str]]:
+    rc, out, err = await capture(
+        ["git", "diff", "--no-renames", "--name-only", "-z", "HEAD", "--"], path
+    )
+    if rc:
+        raise RuntimeError(os.fsdecode(err))
+    return [os.fsdecode(name) for name in out.split(b"\0") if name], await _untracked(path)
 
 
 async def _run_git(cwd: str, *args: str) -> tuple[int, str, str]:
@@ -39,6 +54,7 @@ async def create_peer_worktree(repo_path: str, run_id: str) -> WorktreeInfo:
     """Create an isolated sibling Git worktree outside the main repository tree."""
     repo_root = await get_repo_root(repo_path)
     root_path = pathlib.Path(repo_root)
+    base_branch = await current_branch(repo_root)
 
     rc, base_sha_out, err = await _run_git(repo_root, "rev-parse", "HEAD")
     if rc != 0:
@@ -59,12 +75,15 @@ async def create_peer_worktree(repo_path: str, run_id: str) -> WorktreeInfo:
         worktree_path=str(peer_dir),
         branch_name=branch_name,
         base_sha=base_sha,
+        base_branch=base_branch,
     )
 
 
 async def get_porcelain_status(worktree_path: str) -> list[str]:
     """Inspect dirty/untracked files using null-delimited git status --porcelain=v1 -z."""
-    rc, out, err = await capture(["git", "status", "--porcelain=v1", "-z"], worktree_path)
+    rc, out, err = await capture(
+        ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"], worktree_path
+    )
     if rc:
         raise RuntimeError(err.decode(errors="replace"))
     if not out:
@@ -226,7 +245,13 @@ async def reconcile_worktree(worktree_path: str, expected_sha: str | None) -> tu
 
 
 async def merge_worktree_to_main(
-    repo_root: str, branch_name: str, worktree_path: str, expected_sha: str | None = None
+    repo_root: str,
+    branch_name: str,
+    worktree_path: str,
+    expected_sha: str | None = None,
+    *,
+    base_branch: str,
+    squash: bool = False,
 ) -> tuple[bool, str]:
     """Only merge a clean worktree on the expected branch."""
     if not worktree_path or not pathlib.Path(worktree_path).is_dir():
@@ -238,9 +263,23 @@ async def merge_worktree_to_main(
         rc, head, _ = await _run_git(worktree_path, "rev-parse", "HEAD")
         if rc or head.strip() != expected_sha:
             return False, "The worktree advanced after verification"
-    rc, out, err = await _run_git(
-        repo_root, "merge", "--no-ff", expected_sha or branch_name, "-m", f"Merge {branch_name}"
-    )
+    if await get_porcelain_status(repo_root):
+        return False, "Clean the original checkout before merging"
+    if not base_branch or await current_branch(repo_root) != base_branch:
+        return (
+            False,
+            "Destination branch differs from launch or was not recorded. Check the original checkout.",
+        )
+    target = expected_sha or branch_name
+    message = f"Merge {branch_name}"
+    args = ["--squash", target] if squash else ["--no-ff", target, "-m", message]
+    rc, out, err = await _run_git(repo_root, "--no-replace-objects", "merge", *args)
     if rc != 0:
         return False, (err or out).strip()
+    if squash:
+        if await current_branch(repo_root) != base_branch:
+            return False, "Branch changed during squash. Inspect the staged changes."
+        rc, out, err = await _run_git(repo_root, "commit", "-m", f"Squash {branch_name}")
+        if rc:
+            return False, "Squash commit failed. Inspect the original index. " + (err or out).strip()
     return True, out.strip() or f"Merged {branch_name} successfully."

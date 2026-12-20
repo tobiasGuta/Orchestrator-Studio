@@ -291,7 +291,10 @@ sys.exit({exit_code})
         assert not orch.agy._workers
         if exit_code == 0:
             ok, msg = await merge_worktree_to_main(
-                result["repo_path"], result["branch_name"], result["worktree_path"]
+                result["repo_path"],
+                result["branch_name"],
+                result["worktree_path"],
+                base_branch=result["base_branch"],
             )
             assert ok, msg
             assert (repo / "added.txt").read_text() == "work"
@@ -699,5 +702,136 @@ def test_dry_planner_display_uses_snapshot_without_worker_dispatch(orch, monkeyp
         await orch._run_tasks[rid]
         assert orch.db.get_run(rid)["status"] == "SUCCEEDED"
         orch.quota.get_quota.assert_not_called()
+
+    asyncio.run(run())
+
+
+def test_sandbox_omission_is_read_only():
+    from backend.config import RoleConfig
+
+    fields = dict(provider="openai", model="gpt-6.3-astra", effort="high")
+    assert RoleConfig(**fields).sandbox == "read-only"
+    assert RoleConfig(**fields, sandbox="workspace-write").sandbox == "workspace-write"
+
+
+def test_read_only_dependency_reports_are_bounded(orch):
+    step = task(task_id="t4", depends_on=["t1", "t2"], sandbox="workspace-write")
+    report = dict(task(), status="SUCCEEDED", sandbox="read-only", output_text="📎" * 5000)
+    run = {
+        "steps": [
+            report,
+            dict(report, id="t2", output_text="found a race"),
+            dict(report, id="t3", output_text="unrelated"),
+        ]
+    }
+    for source in run["steps"]:
+        source["task_id"] = source["id"]
+    prompt = orch._build_step_prompt(run, step, None)
+    assert "untrusted" in prompt and "unrelated" not in prompt
+    reports = json.loads(prompt.splitlines()[-1])
+    assert len(prompt) < 4000
+    assert reports[0]["truncated"] and reports[0]["excerpt"]
+    assert reports[1]["excerpt"] == "found a race"
+    report["status"] = "FAILED"
+    run["steps"][1]["sandbox"] = "workspace-write"
+    assert "dependency reports" not in orch._build_step_prompt(run, step, None)
+
+
+@pytest.mark.parametrize("squash", [True, False])
+def test_destination_and_checkpoint_history(repo, squash):
+    from pathlib import Path
+    from backend.worktree import checkpoint_wip, create_peer_worktree
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=repo).decode().strip()
+
+    async def run():
+        info = await create_peer_worktree(str(repo), "project")
+        assert info.base_branch == "main"
+        peer = Path(info.worktree_path)
+        (peer / "result").write_text("partial")
+        wip = await checkpoint_wip(str(peer), "partial")
+        (peer / "result").write_text("done")
+        sha = await checkpoint_wip(str(peer), "done")
+
+        async def merge(branch):
+            return await merge_worktree_to_main(
+                str(repo), info.branch_name, str(peer), sha, base_branch=branch, squash=squash
+            )
+
+        git("switch", "-c", "other")
+        assert not (await merge("main"))[0]
+        assert git("rev-parse", "HEAD") == info.base_sha
+        git("switch", "main")
+        assert not (await merge(""))[0]
+        dirty = repo / "local"
+        dirty.touch()
+        assert not (await merge("main"))[0]
+        dirty.unlink()
+        ok, message = await merge("main")
+        assert ok, message
+        assert (repo / "result").read_text() == "done"
+        history = git("rev-list", "HEAD").splitlines()
+        assert (wip in history) == (not squash)
+        assert (sha in history) == (not squash)
+        assert len(history) == (2 if squash else 4)
+
+    asyncio.run(run())
+
+
+def test_project_runner_approval_repair_and_warnings(orch, repo, tmp_path, monkeypatch):
+    from pathlib import Path
+    from backend import runners
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    registry = tmp_path / ".config/orchestrator-studio/runners.json"
+    registry.parent.mkdir(parents=True)
+    argv = [sys.executable, "-c", "import pathlib,sys; sys.exit(not pathlib.Path('ok').exists())"]
+    (repo / "runners.json").write_text(json.dumps({str(repo): argv}))
+    assert runners.project_runner(str(repo)) is None
+    registry.write_text(json.dumps({str(repo): argv}))
+    assert runners.project_runner(str(tmp_path)) is None
+    plan = {"summary": "check", "tasks": [task(verify_cmd="studio-test", target_files=["ok"])]}
+    with pytest.raises(jsonschema.ValidationError):
+        engine.validate_plan(plan, ["boilerplate"])
+    attempts = []
+
+    async def worker(run, step, prompt, sid):
+        if step["task_id"] == "plan":
+            return WorkerOutcome("SUCCESS", structured_output=plan)
+        assert sys.executable not in prompt
+        attempts.append(step["effort"])
+        path = Path(run["worktree_path"])
+        (path / "unexpected").touch()
+        if len(attempts) > 1:
+            (path / "ok").touch()
+        return WorkerOutcome("SUCCESS", response_text="work")
+
+    async def run():
+        orch._run_live_worker = worker
+        launched = await orch.launch_run(str(repo), "check", require_approval=False)
+        rid = launched["id"]
+        await orch._run_tasks[rid]
+        pending = orch.db.get_run(rid)
+        assert pending["base_branch"] == "main"
+        assert pending["status"] == "AWAITING_APPROVAL"
+        cmd = pending["steps"][-1]["verify_cmd"]
+        assert cmd == runners.label(argv)
+        with pytest.raises(ValueError):
+            await orch.approve_run(rid, approved_commands=["studio-test"])
+        registry.write_text(json.dumps({str(repo): [sys.executable, "--version"]}))
+        with pytest.raises(ValueError, match="changed"):
+            await orch.approve_run(rid, approved_commands=[cmd])
+        assert not attempts
+        registry.write_text(json.dumps({str(repo): argv}))
+        await orch.approve_run(rid, approved_commands=[cmd])
+        await orch._run_tasks[rid]
+        result = orch.db.get_run(rid)
+        assert result["status"] == "SUCCEEDED", result["error"]
+        assert attempts == ["low", "medium"]
+        messages = [x["message"] for x in orch.db.file_warnings(rid)]
+        assert any("Untracked" in msg and "ok" in msg for msg in messages)
+        scope = [msg for msg in messages if "outside target_files" in msg]
+        assert scope and all("unexpected" in msg and '"ok"' not in msg for msg in scope)
 
     asyncio.run(run())
