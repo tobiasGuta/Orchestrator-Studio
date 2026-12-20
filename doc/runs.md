@@ -9,11 +9,13 @@ A **profile** chooses one planner and a set of available workers. A **plan** ass
 1. In **New run**, select **Coding**, leave **Dry run** and **Require approval** enabled, and enter a short goal. Choose **Launch run**. In **Run monitor**, inspect the two tasks and select **Approve & Execute Plan**. The planner is simulated. The sample diff, token counts and verification output are illustrative.
 2. Start another **Dry run**. This time clear **Require approval** and select **Simulate quota pause**. Watch for `PAUSED_QUOTA`, then click **Verify Quota & Resume**. Turning off approval for this exercise keeps the simulation flag on the initial dispatch path. Re-enable approval before live work.
 
-The baseline simulator builds a chain from up to eight enabled workers in profile order. Preview builds place independent reviewers last. The pause targets the second task, or the first for a single worker. On the baseline build a writer in position two also demonstrates a failed check and repair. The [hybrid example](../examples/hybrid.yaml) has that ordering. In preview builds synthetic host checks are marked skipped.
+3. Try **Two explorers → writer** or **Architecture discovery**. Follow the [adaptive exercises](adaptive.md#try-it-without-live-workers) to practice a quota pause during replanning, rejection or budget exhaustion.
+
+The standard simulator builds a chain from up to eight enabled workers in profile order. Preview builds place independent reviewers last. The pause targets the second task, or the first for a single worker. On the baseline build a writer in position two also demonstrates a failed check and repair. The [hybrid example](../examples/hybrid.yaml) has that ordering. In preview builds synthetic host checks are marked skipped.
 
 ## Launch live work
 
-1. Complete [preflight](setup.md#check-readiness). Save or discard any draft settings. Select a profile and inspect **Team overview**. Use **Default** for inspection or **Coding** for changes in the bundled configuration.
+1. Complete [preflight](setup.md#check-readiness). Save or discard any draft settings. Select a profile and inspect **Team overview**. For inspection alone, choose a profile whose enabled workers are all read-only.
 2. Select **Browse** or enter the project's absolute path. A dot refers to the server's working directory, usually Studio itself. **Remember profile for this path** stores a preference in the current browser. It does not add a file to the project.
 3. Write a goal with a concrete failure, expected behavior, scope, constraints and desired checks. For example,
 
@@ -53,7 +55,9 @@ A valid plan for the bundled Coding profile could look like this.
 
 Studio adds the profile's enabled worker IDs to the [schema](../plan.schema.json). Plans contain 1–8 tasks. IDs must be unique and match `t` followed by digits. All dependencies must exist, and the graph must be acyclic. Include every field shown. Extra fields are rejected. The planner produces this JSON internally. The launch API takes a goal.
 
-Check that the reviewer depends on all the work it should inspect. Tasks share the worktree. A successful read-only task also passes a JSON excerpt of its final output to each direct dependent, including across providers. The prompt labels these reports as untrusted data and includes the task, role and truncation flag. Each encoded excerpt is capped at 1,500 characters. Put important findings first. Full transcripts and writer output stay out of this handoff.
+Check that the reviewer depends on all the work it should inspect. Tasks share the worktree. Each successful worker can supply a [bounded handoff](adaptive.md#what-reaches-the-next-worker) to its direct dependents, including across providers. Studio keeps up to 4 KiB per report and 16 KiB per injected block. Expand **Handoff** on the source and check **Reports supplied** on the receiving task. Put important constraints first.
+
+If a worker finds that the remaining plan is unsafe, inspect the discovery, checkpoint and affected tasks. **Generate revised plan** spends one pass. Check the changes against the original goal before authorizing any revised work. **Reject and stay paused** keeps execution stopped. See [revision rules](adaptive.md#revision-rules-and-limits).
 
 Use exact repository-relative paths in `target_files`. Studio checks pending tracked and nonignored untracked changes against a nonempty list before host verification and on a worker quota pause. An empty list leaves scope unspecified. Directory prefixes and globs have no special meaning. A mismatch produces a warning. It does not block the worker or its checkpoint.
 

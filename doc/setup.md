@@ -17,7 +17,7 @@ python -m pip install -r requirements.txt
 python -m uvicorn backend.main:app --host 127.0.0.1 --port 8765 --no-proxy-headers
 ```
 
-Open [http://127.0.0.1:8765](http://127.0.0.1:8765). Stop the server with Ctrl+C when runs are idle. Reactivate the environment in each new shell. The bundled [run.sh](../run.sh) automates environment creation, package installation, preflight and startup. It continues after a preflight warning so you can simulate runs. The baseline launcher fixes the address at `127.0.0.1:8765`. For a checkout with a configurable launcher, check [the binding instructions](preview.md#startup-and-upgrades) first.
+Open [http://127.0.0.1:8765](http://127.0.0.1:8765). Stop the server with Ctrl+C when runs are idle. Reactivate the environment in each new shell. The bundled [run.sh](../run.sh) automates environment creation, package installation, preflight and startup. It continues after a preflight warning so you can simulate runs. The bundled launcher binds to `127.0.0.1` and reads `server.port` from YAML. The explicit Uvicorn command above uses port 8765.
 
 Keep the listener local. Studio can list directories, read run data, launch processes and merge Git changes. Host and Origin validation filters browser requests. Other local programs can still call the API. Avoid public port forwarding, shared hosts, automatic reload and multiple Uvicorn workers.
 

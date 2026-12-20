@@ -4,8 +4,8 @@ import asyncio
 import hashlib
 import os
 import pathlib
-import stat
 import re
+import stat
 from dataclasses import dataclass
 
 from .proc import capture
@@ -50,7 +50,9 @@ async def get_repo_root(path: str) -> str:
     return out.strip()
 
 
-async def create_peer_worktree(repo_path: str, run_id: str) -> WorktreeInfo:
+async def create_peer_worktree(
+    repo_path: str, run_id: str, *, start_sha: str | None = None
+) -> WorktreeInfo:
     """Create an isolated sibling Git worktree outside the main repository tree."""
     repo_root = await get_repo_root(repo_path)
     root_path = pathlib.Path(repo_root)
@@ -59,11 +61,23 @@ async def create_peer_worktree(repo_path: str, run_id: str) -> WorktreeInfo:
     rc, base_sha_out, err = await _run_git(repo_root, "rev-parse", "HEAD")
     if rc != 0:
         raise RuntimeError(f"Repository must have at least one commit: {err.strip()}")
-    base_sha = base_sha_out.strip()
+    base_sha = start_sha or base_sha_out.strip()
+    if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", base_sha):
+        raise ValueError("A full starting commit is required")
 
     safe_id = re.sub(r"[^a-zA-Z0-9_-]", "-", run_id)
     branch_name = f"orch/{safe_id}"
     peer_dir = root_path.parent / ".orch-worktrees" / f"{root_path.name}-{safe_id}"
+    if start_sha:
+        if peer_dir.resolve() != peer_dir or peer_dir.exists() or peer_dir.is_symlink():
+            raise ValueError("Corrective worktree must be a new peer directory")
+        rc, entries, _ = await _run_git(repo_root, "worktree", "list", "--porcelain", "-z")
+        if rc or any(
+            peer_dir.is_relative_to(item[9:])
+            for item in entries.split("\0")
+            if item.startswith("worktree ")
+        ):
+            raise ValueError("Cannot create a nested worktree")
     peer_dir.parent.mkdir(parents=True, exist_ok=True)
 
     rc, _, err = await _run_git(repo_root, "worktree", "add", "-b", branch_name, str(peer_dir), base_sha)
@@ -225,23 +239,48 @@ async def list_deleted_test_files(worktree_path: str, base_sha: str) -> list[str
     return flagged
 
 
-async def reconcile_worktree(worktree_path: str, expected_sha: str | None) -> tuple[bool, str]:
-    """Verify worktree exists and reconcile HEAD against expected WIP checkpoint SHA."""
-    p = pathlib.Path(worktree_path)
-    if not p.exists():
-        return False, f"Worktree directory missing: {worktree_path}"
-    rc, head_out, err = await _run_git(worktree_path, "rev-parse", "HEAD")
-    if rc != 0:
-        return False, f"Worktree Git metadata invalid: {err.strip()}"
-    head = head_out.strip()
-    dirty = await get_porcelain_status(worktree_path)
-    if dirty:
-        head = (
-            await checkpoint_wip(worktree_path, "chore(orch): crash-recovery WIP checkpoint")
-        ) or head
-    if expected_sha and head != expected_sha:
-        return True, f"Worktree reconciled at {head[:8]} (advanced from {expected_sha[:8]})"
-    return True, f"Worktree clean at {head[:8]}"
+async def source_changes(path: str, base: str, checkpoint: str) -> bool:
+    """Compare committed trees, including cases where a change was reverted."""
+    rc, _, err = await _run_git(
+        path,
+        "--no-replace-objects",
+        "diff",
+        "--quiet",
+        "--no-ext-diff",
+        "--ignore-submodules=none",
+        base,
+        checkpoint,
+        "--",
+    )
+    if rc not in (0, 1):
+        raise RuntimeError(err.strip() or "Unable to compare checkpoints")
+    return rc == 1
+
+
+async def reconcile_worktree(run: dict, *, recovery=False) -> str:
+    """Ordinary resumes require the exact checkpoint. Only boot can save dirty work."""
+    path = run["worktree_path"]
+    expected = run["wip_commit_sha"] or run["base_sha"]
+    if not path or not pathlib.Path(path).is_dir() or not expected:
+        raise ValueError("Missing worktree or checkpoint")
+    rc, branch, _ = await _run_git(path, "branch", "--show-current")
+    if rc or not run["branch_name"] or branch.strip() != run["branch_name"]:
+        raise ValueError("Worktree is not on the recorded task branch")
+    rc, out, _ = await _run_git(path, "rev-parse", "HEAD")
+    head = out.strip()
+    if rc or not head:
+        raise ValueError("Worktree HEAD unavailable")
+    if head != expected and (
+        not recovery or (await _run_git(path, "merge-base", "--is-ancestor", expected, head))[0]
+    ):
+        raise ValueError("Worktree HEAD differs from the recorded checkpoint")
+    if await get_porcelain_status(path):
+        if not recovery:
+            raise ValueError("Worktree changed since the checkpoint")
+        head = await checkpoint_wip(path, "chore(orch): crash-recovery WIP checkpoint")
+        if not head:
+            raise ValueError("Failed to save recovery checkpoint")
+    return head
 
 
 async def merge_worktree_to_main(
@@ -250,6 +289,8 @@ async def merge_worktree_to_main(
     worktree_path: str,
     expected_sha: str | None = None,
     *,
+    identity=None,
+    revalidate=None,
     base_branch: str,
     squash: bool = False,
 ) -> tuple[bool, str]:
@@ -258,11 +299,25 @@ async def merge_worktree_to_main(
         return False, "The task worktree is missing"
     rc, branch, _ = await _run_git(worktree_path, "branch", "--show-current")
     if rc or branch.strip() != branch_name or await get_porcelain_status(worktree_path):
-        return False, "Worktree branch or contents changed after verification"
+        return False, "Worktree branch or contents changed after the checkpoint"
     if expected_sha:
         rc, head, _ = await _run_git(worktree_path, "rev-parse", "HEAD")
         if rc or head.strip() != expected_sha:
-            return False, "The worktree advanced after verification"
+            return False, "The worktree advanced after the checkpoint"
+    if identity:
+        actual = await checkpoint_identity(
+            {
+                "repo_path": repo_root,
+                "worktree_path": worktree_path,
+                "branch_name": branch_name,
+                "base_sha": identity["baseline"],
+                "wip_commit_sha": expected_sha,
+            }
+        )
+        if actual != identity:
+            return False, "Checkpoint identity changed during merge"
+    if revalidate:
+        await revalidate()
     if await get_porcelain_status(repo_root):
         return False, "Clean the original checkout before merging"
     if not base_branch or await current_branch(repo_root) != base_branch:
@@ -283,3 +338,126 @@ async def merge_worktree_to_main(
         if rc:
             return False, "Squash commit failed. Inspect the original index. " + (err or out).strip()
     return True, out.strip() or f"Merged {branch_name} successfully."
+
+
+async def checkpoint_identity(run, *, allow_dirty=False, recovering=False):
+    """Authenticate the linked checkout against Git, without staging or repairing anything."""
+    repo, wt = run["repo_path"], run["worktree_path"]
+    base, head = run["base_sha"], run["wip_commit_sha"]
+    if not all((repo, wt, run["branch_name"])) or not all(
+        re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", sha or "") for sha in (base, head)
+    ):
+        raise ValueError("An existing full baseline and checkpoint are required")
+
+    async def git(path, *args):
+        rc, out, _ = await _run_git(path, "--no-optional-locks", "--no-replace-objects", *args)
+        if rc:
+            raise ValueError("Git could not validate the checkpoint or its ancestry")
+        return out.rstrip("\n")
+
+    async def checkout(path):
+        root, common, local = (
+            await git(
+                path,
+                "rev-parse",
+                "--path-format=absolute",
+                "--show-toplevel",
+                "--git-common-dir",
+                "--git-dir",
+            )
+        ).splitlines()
+        if (
+            pathlib.Path(path).resolve(strict=True) != pathlib.Path(root)
+            or str(pathlib.Path(path).absolute()) != root
+        ):
+            raise ValueError("Unexpected checkout root")
+        return common, local
+
+    common, main_git = await checkout(repo)
+    peer_common, peer_git = await checkout(wt)
+    if (
+        common != peer_common
+        or peer_git == main_git
+        or pathlib.Path(peer_git).parent != pathlib.Path(common) / "worktrees"
+    ):
+        raise ValueError("Wrong repository or linked worktree")
+    if not (pathlib.Path(peer_git) / "gitdir").read_text().strip() == str(pathlib.Path(wt) / ".git"):
+        raise ValueError("Worktree registration mismatch")
+    if await git(wt, "symbolic-ref", "HEAD") != "refs/heads/" + run["branch_name"]:
+        raise ValueError("Wrong implementation branch")
+    actual_head = await git(wt, "rev-parse", "HEAD")
+    if recovering:
+        await git(wt, "merge-base", "--is-ancestor", head, actual_head)
+        head = actual_head
+    await git(wt, "merge-base", "--is-ancestor", base, head)
+    if run.get("lineage"):
+        start = run["lineage"]["start_sha"]
+        await git(wt, "merge-base", "--is-ancestor", start, head)
+        if await git(wt, "rev-list", "--merges", "--max-count=1", f"{start}..{head}"):
+            raise ValueError("Corrective history contains a merge. Inspect the unexpected ancestry.")
+    tree = await git(wt, "rev-parse", "--verify", head + "^{tree}")
+    # Index hints can hide modified files from status. Reject ambiguous sparse checkouts.
+    entries = (await git(wt, "ls-files", "-v", "-z")).split("\0")
+    if any(entry and (entry[0].islower() or entry[0] == "S") for entry in entries):
+        raise ValueError("Cannot verify skipped or assume-unchanged files")
+    if not allow_dirty and await git(
+        wt, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"
+    ):
+        raise ValueError("Worktree has staged, unstaged or untracked changes")
+    if await git(wt, "rev-parse", "HEAD") != head:
+        raise ValueError("Checkpoint HEAD changed")
+    return {
+        "repository": repo,
+        "common_dir": common,
+        "worktree": wt,
+        "git_dir": peer_git,
+        "branch": run["branch_name"],
+        "baseline": base,
+        "checkpoint": head,
+        "tree": tree,
+    }
+
+
+async def corrective_destination(repo, baseline, expected=None):
+    """Pin the clean development branch. Never switch branches or reconcile drift."""
+
+    async def git(*args):
+        rc, out, _ = await _run_git(repo, "--no-optional-locks", "--no-replace-objects", *args)
+        if rc:
+            raise ValueError("Cannot verify the original development branch")
+        return out.rstrip("\n")
+
+    target = {
+        "repository": await git("rev-parse", "--show-toplevel"),
+        "git_dir": await git("rev-parse", "--absolute-git-dir"),
+        "branch": await git("symbolic-ref", "HEAD"),
+        "baseline": await git("rev-parse", "HEAD"),
+    }
+    if (
+        target["repository"] != repo
+        or target["baseline"] != baseline
+        or (expected and target != expected)
+    ):
+        raise ValueError(
+            "Destination changed. Review the current development branch and plan a new run from its HEAD."
+        )
+    if await git("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"):
+        raise ValueError("Destination has local changes. Inspect and clean it before proceeding.")
+    return target
+
+
+async def review_diff(run):
+    rc, diff, _ = await _run_git(
+        run["worktree_path"],
+        "--no-replace-objects",
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--binary",
+        run["base_sha"],
+        run["wip_commit_sha"],
+        "--",
+    )
+    if rc or not diff or "\ufffd" in diff:
+        raise ValueError("Cannot supply a complete readable diff")
+    return diff

@@ -1,22 +1,43 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
+import hashlib
+import secrets
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+import yaml
+from fastapi import (
+    FastAPI,
+    Header,
+    HTTPException,
+    Request,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 import verify_env
 
+from . import corrections
+from .acceptance import (
+    MISSION_LIMIT,
+    BoundRequest,
+    Evidence,
+    Requirements,
+    ReviewRequest,
+)
+from .adaptive import RevisionAction, Scenario
 from .config import (
     DEFAULT_ANTIGRAVITY_MODELS,
     MODEL_EFFORT_CATALOG,
     OPENAI_ALLOWED_MODELS,
     OrchestratorConfig,
+    get_config_path,
     get_project_root,
     load_config,
     parse_agy_models_output,
@@ -60,6 +81,8 @@ class WebSocketHub:
 
 config_lock = asyncio.Lock()
 cfg: OrchestratorConfig = load_config()
+# Runtime host overrides are separate from the immutable on-disk settings.
+disk_settings = cfg.model_dump(include={"server", "providers", "version"})
 db = StateDB(get_project_root() / "data" / "orchestrator.sqlite3")
 quota_monitor = QuotaMonitor(cfg)
 ws_hub = WebSocketHub()
@@ -119,10 +142,27 @@ app.mount(
 )
 
 
-def allowed_headers(headers, *, websocket=False):
+def authorized(connection):
+    if connection.client and connection.client.host in ("127.0.0.1", "::1"):
+        return True
+    password = getattr(connection.app.state, "remote_password", None)
+    if not password:
+        return False
+    expected = b"Basic " + base64.b64encode(f"studio:{password}".encode())
+    return secrets.compare_digest(connection.headers.get("authorization", "").encode(), expected)
+
+
+def allowed_headers(connection, *, websocket=False):
+    headers = connection.headers
     hosts = headers.getlist("host")
     origins = headers.getlist("origin")
-    if len(hosts) != 1 or hosts[0].lower() not in cfg.server.allowed_hosts:
+    if len(hosts) != 1:
+        return False
+    # Accept a literal interface address only when it matches the actual socket.
+    server = connection.scope.get("server")
+    if cfg.server.host == "0.0.0.0" and server and hosts[0] == f"{server[0]}:{server[1]}":
+        return (not origins and not websocket) or origins == [f"http://{hosts[0]}"]
+    if hosts[0].lower() not in cfg.server.allowed_hosts:
         return False
     if not origins:
         return not websocket
@@ -130,9 +170,15 @@ def allowed_headers(headers, *, websocket=False):
 
 
 @app.middleware("http")
-async def validate_loopback_host_and_origin(request: Request, call_next):
-    if not allowed_headers(request.headers):
+async def validate_host_and_origin(request: Request, call_next):
+    if not allowed_headers(request):
         return JSONResponse(status_code=403, content={"detail": "Disallowed Host or Origin"})
+    if not authorized(request):
+        return JSONResponse(
+            status_code=401,
+            content={"detail": "Sign in to Studio"},
+            headers={"WWW-Authenticate": 'Basic realm="Orchestrator Studio"'},
+        )
     response = await call_next(request)
     # Revalidate local dashboard assets after upgrades, retaining ETag-based 304s.
     if request.url.path == "/" or request.url.path.startswith("/assets/"):
@@ -143,10 +189,14 @@ async def validate_loopback_host_and_origin(request: Request, call_next):
 class LaunchRunRequest(BaseModel):
     profile: str | None = None
     repo_path: str = "."
-    goal: str
+    goal: str = Field(max_length=MISSION_LIMIT, pattern=r"^[^\x00]+$")
     simulate: bool = False
     require_approval: bool | None = None
     simulate_quota_pause: bool = False
+    scenario: Scenario = "standard"
+
+
+LaunchRunRequest.model_rebuild(_types_namespace=globals())
 
 
 class ApproveRunRequest(BaseModel):
@@ -218,34 +268,76 @@ async def recheck_health():
     }
 
 
-@app.get("/api/config")
-async def get_config():
-    yaml_text = (get_project_root() / "orchestrator.yaml").read_text(encoding="utf-8")
+def config_revision(raw: bytes) -> str:
+    return '"' + hashlib.sha256(raw).hexdigest() + '"'
+
+
+def config_payload(raw: bytes):
     return {
         "config": cfg.model_dump(mode="json"),
-        "yaml": yaml_text,
-        "model_catalog": MODEL_EFFORT_CATALOG,
-        "provider_models": discovered_provider_models,
+        "yaml": raw.decode(),
+        "revision": config_revision(raw),
+        "missing_reviewers": cfg.missing_reviewers(),
+        "mission_limit": MISSION_LIMIT,
     }
 
 
-@app.put("/api/config")
-async def update_config(new_cfg: OrchestratorConfig):
+def check_fixed_settings(candidate):
+    if (candidate.server, candidate.providers, candidate.version) != (
+        cfg.server,
+        cfg.providers,
+        cfg.version,
+    ):
+        raise HTTPException(
+            403, "Server and provider settings are read-only. Restart after manual changes."
+        )
+
+
+@app.get("/api/config")
+async def get_config():
     global cfg
     async with config_lock:
-        if (new_cfg.server, new_cfg.providers, new_cfg.version) != (
-            cfg.server,
-            cfg.providers,
-            cfg.version,
-        ):
-            raise HTTPException(403, "Server and provider settings are read-only")
-        yaml_text = save_config(new_cfg)
+        try:
+            raw = get_config_path().read_bytes()
+            disk = OrchestratorConfig.model_validate(yaml.safe_load(raw), context={"repair": True})
+        except (OSError, ValueError, yaml.YAMLError) as exc:
+            raise HTTPException(
+                409, "Check orchestrator.yaml for invalid or missing settings."
+            ) from exc
+        if disk.model_dump(include=set(disk_settings)) != disk_settings:
+            raise HTTPException(409, "Server or provider settings changed on disk. Restart Studio.")
+        disk.server = cfg.server
+        if disk != cfg:
+            cfg = disk
+            engine.reload_config(cfg)
+        return {
+            **config_payload(raw),
+            "model_catalog": MODEL_EFFORT_CATALOG,
+            "provider_models": discovered_provider_models,
+        }
+
+
+@app.put("/api/config")
+async def update_config(new_cfg: OrchestratorConfig, if_match: str | None = Header(default=None)):
+    global cfg
+    async with config_lock:
+        check_fixed_settings(new_cfg)
+        if not if_match:
+            raise HTTPException(428, "Load settings first and supply the revision in If-Match.")
+        try:
+            current = get_config_path().read_bytes()
+        except OSError as exc:
+            raise HTTPException(409, "Configuration unavailable. Check orchestrator.yaml.") from exc
+        if if_match != config_revision(current):
+            raise HTTPException(412, "Settings changed. Review your draft and reload before saving.")
+        persisted = new_cfg.model_dump()
+        persisted.update(disk_settings)
+        yaml_text = save_config(OrchestratorConfig.model_validate(persisted))
         cfg = new_cfg
         engine.reload_config(cfg)
-        await ws_hub.broadcast(
-            {"type": "config_updated", "config": cfg.model_dump(mode="json"), "yaml": yaml_text}
-        )
-        return {"config": new_cfg.model_dump(mode="json"), "yaml": yaml_text}
+        payload = config_payload(yaml_text.encode())
+        await ws_hub.broadcast({"type": "config_updated", **payload})
+        return payload
 
 
 @app.get("/api/quota")
@@ -275,6 +367,10 @@ async def list_runs():
 
 @app.post("/api/runs")
 async def create_run(req: LaunchRunRequest):
+    if (req.profile or cfg.default_profile) in cfg.missing_reviewers():
+        raise HTTPException(
+            409, "Edit profile and assign an enabled independent reviewer before launch."
+        )
     if not req.goal.strip():
         raise HTTPException(status_code=400, detail="Goal must not be empty.")
     if req.profile is not None and req.profile not in cfg.profiles:
@@ -283,24 +379,93 @@ async def create_run(req: LaunchRunRequest):
         repo_path = str(Path(req.repo_path).expanduser())
     except RuntimeError as exc:
         raise HTTPException(400, "Cannot expand repository path") from exc
-    run = await engine.launch_run(
-        profile=req.profile,
-        repo_path=repo_path,
-        goal=req.goal.strip(),
-        simulate=req.simulate,
-        require_approval=req.require_approval,
-        simulate_quota_pause=req.simulate_quota_pause,
-    )
+    try:
+        run = await engine.launch_run(
+            profile=req.profile,
+            repo_path=repo_path,
+            goal=req.goal.strip(),
+            simulate=req.simulate,
+            require_approval=req.require_approval,
+            simulate_quota_pause=req.simulate_quota_pause,
+            scenario=req.scenario,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     return {"run": run}
+
+
+@app.get("/api/runs/{run_id}/adaptive")
+async def get_revisions(run_id: str):
+    try:
+        return engine.workflow.details(run_id)
+    except KeyError as exc:
+        raise HTTPException(404, "Run not found") from exc
+
+
+@app.post("/api/runs/{run_id}/adaptive")
+async def revision_action(run_id: str, req: RevisionAction):
+    try:
+        return {
+            "run": await engine.workflow.act(
+                run_id, req.action, req.version, req.binding, req.approved_commands
+            )
+        }
+    except KeyError as exc:
+        raise HTTPException(404, "Run not found") from exc
+    except (ValueError, OSError, RuntimeError, TimeoutError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+async def _acceptance_action(run_id, payload):
+    try:
+        return {"run": await engine.acceptance.submit(run_id, payload)}
+    except KeyError as exc:
+        raise HTTPException(404, "Run not found") from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@app.post("/api/runs/{run_id}/corrections")
+async def start_correction(run_id: str, payload: corrections.CorrectionRequest):
+    try:
+        return {"run": await corrections.start(engine, run_id, payload)}
+    except KeyError as exc:
+        raise HTTPException(404, "Run not found") from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@app.post("/api/runs/{run_id}/evidence")
+async def record_evidence(run_id: str, payload: Evidence):
+    return await _acceptance_action(run_id, payload)
+
+
+@app.post("/api/runs/{run_id}/requirements")
+async def apply_requirements(run_id: str, payload: Requirements):
+    return await _acceptance_action(run_id, payload)
+
+
+@app.post("/api/runs/{run_id}/reviews")
+async def request_review(run_id: str, payload: ReviewRequest):
+    return await _acceptance_action(run_id, payload)
 
 
 @app.get("/api/runs/{run_id}")
 async def get_run(run_id: str):
-    run = db.get_run(run_id)
-    if not run:
-        raise HTTPException(status_code=404, detail="Run not found")
+    try:
+        run = await engine.acceptance.inspect(run_id)
+    except KeyError as exc:
+        raise HTTPException(404, "Run not found") from exc
     events = db.list_events(run_id, limit=300)
     return {"run": run, "events": events}
+
+
+@app.get("/api/runs/{run_id}/events")
+async def get_run_events(run_id: str):
+    """Fetch the entire saved stream only when explicitly requested."""
+    if not db.get_run(run_id):
+        raise HTTPException(status_code=404, detail="Run not found")
+    return {"events": db.list_events(run_id, limit=-1)}
 
 
 class RenameRequest(BaseModel):
@@ -316,15 +481,16 @@ async def rename_run(run_id: str, req: RenameRequest):
         raise HTTPException(404, "Run not found")
     db.update_run(run_id, display_name=name)
     await engine.broadcast_run_state(run_id)
-    return {"run": db.get_run(run_id)}
+    return {"run": await engine.acceptance.inspect(run_id)}
 
 
 @app.delete("/api/runs/{run_id}")
 async def delete_run(run_id: str):
     if not db.get_run(run_id):
         raise HTTPException(404, "Run not found")
-    if not db.delete_history(run_id):
-        raise HTTPException(409, "Finish or cancel the run before deleting its history.")
+    async with engine.acceptance.lock(run_id):
+        if not db.delete_history(run_id):
+            raise HTTPException(409, "Active runs, lineage and acceptance history cannot be deleted.")
     await ws_hub.broadcast({"type": "run_deleted", "run_id": run_id})
     return {"ok": True}
 
@@ -346,6 +512,8 @@ async def approve_run(run_id: str, req: ApproveRunRequest):
 async def resume_run(run_id: str):
     try:
         run = await engine.resume_run(run_id, force_probe=True)
+        if run["status"] == "SUCCEEDED":
+            run = await engine.acceptance.inspect(run_id)
         return {"run": run}
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
@@ -356,14 +524,18 @@ async def resume_run(run_id: str):
 @app.post("/api/runs/{run_id}/cancel")
 async def cancel_run(run_id: str):
     run = await engine.cancel_run(run_id)
+    if run.get("status") == "SUCCEEDED":
+        run = await engine.acceptance.inspect(run_id)
     return {"run": run}
 
 
 @app.get("/api/runs/{run_id}/diff")
-async def get_run_diff(run_id: str):
+async def get_run_diff(run_id: str, scope: Literal["cumulative", "correction"] = "cumulative"):
     run = db.get_run(run_id)
     if not run:
         raise HTTPException(status_code=404, detail="Run not found")
+    if scope == "correction" and not run["lineage"]:
+        raise HTTPException(409, "Correction-only diff requires a corrective implementation")
     if run["simulate"]:
         sample_diff = (
             "diff --git a/src/core.py b/src/core.py\n"
@@ -393,7 +565,7 @@ async def get_run_diff(run_id: str):
         }
 
     wt = run.get("worktree_path")
-    base = run.get("base_sha")
+    base = run["lineage"]["start_sha"] if scope == "correction" else run.get("base_sha")
     if not wt or not base:
         return {"stat": "", "diff": ""}
     stat, diff = await get_unified_diff(wt, base)
@@ -404,35 +576,65 @@ async def get_run_diff(run_id: str):
 
 
 @app.post("/api/runs/{run_id}/merge")
-async def merge_run(run_id: str, squash: bool = False):
-    run = db.get_run(run_id)
-    if not run:
-        raise HTTPException(status_code=404, detail="Run not found")
-    if run["status"] != "SUCCEEDED":
-        raise HTTPException(status_code=400, detail="Only SUCCEEDED runs can be merged.")
-    if run["simulate"]:
-        await engine.emit(run_id, "run_merged", {"branch": run["branch_name"], "simulate": True})
-        return {"ok": True, "message": "Simulated merge completed."}
-    try:
-        ok, msg = await merge_worktree_to_main(
-            run["repo_path"],
-            run["branch_name"],
-            run["worktree_path"],
-            run.get("wip_commit_sha"),
-            base_branch=run["base_branch"] or "",
-            squash=squash,
+async def merge_run(run_id: str, expected: BoundRequest | None = None, squash: bool = False):
+    async with engine.acceptance.lock(run_id):
+        try:
+            run = await engine.acceptance.inspect(run_id)
+            if not run["summary"]["merge_allowed"]:
+                raise HTTPException(409, ". ".join(run["summary"]["merge_blockers"]))
+            if (expected or run["revision"] or run["lineage"]) and (
+                not expected
+                or expected.revision != run["revision"]
+                or expected.checkpoint != run["wip_commit_sha"]
+            ):
+                raise HTTPException(409, "Refresh the checkpoint and acceptance history before merging")
+
+            async def recheck_correction():
+                current = await engine.acceptance.inspect(run_id)
+                if (
+                    not current["summary"]["merge_allowed"]
+                    or current["identity"] != run["identity"]
+                    or current["revision"] != run["revision"]
+                    or current["lineage"] != run["lineage"]
+                ):
+                    raise HTTPException(
+                        409,
+                        "Corrective lineage or destination changed. Recheck the original branch and checkpoint.",
+                    )
+
+            ok, msg = await merge_worktree_to_main(
+                run["repo_path"],
+                run["branch_name"],
+                run["worktree_path"],
+                run["wip_commit_sha"],
+                identity=run["identity"],
+                base_branch=run["base_branch"] or "",
+                squash=squash,
+                **({"revalidate": recheck_correction} if run["lineage"] else {}),
+            )
+        except KeyError as exc:
+            raise HTTPException(404, "Run not found") from exc
+        except (OSError, RuntimeError, ValueError, TimeoutError) as exc:
+            raise HTTPException(409, "Cannot validate or merge the checkpoint") from exc
+        if not ok:
+            raise HTTPException(status_code=409, detail=msg)
+        await engine.emit(
+            run_id,
+            "run_merged",
+            {
+                "branch": run["branch_name"],
+                "checkpoint": run["wip_commit_sha"],
+                "squash": squash,
+                "revision": run["revision"],
+            },
         )
-    except (OSError, RuntimeError, TypeError) as exc:
-        raise HTTPException(409, str(exc)) from exc
-    if not ok:
-        raise HTTPException(status_code=409, detail=msg)
-    await engine.emit(run_id, "run_merged", {"branch": run["branch_name"], "squash": squash})
-    return {"ok": True, "message": msg}
+        await engine.broadcast_run_state(run_id)
+        return {"ok": True, "message": msg}
 
 
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket):
-    if not allowed_headers(ws.headers, websocket=True):
+    if not allowed_headers(ws, websocket=True) or not authorized(ws):
         await ws.close(code=1008)
         return
     await ws_hub.connect(ws)

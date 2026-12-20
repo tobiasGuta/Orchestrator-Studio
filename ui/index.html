@@ -7,7 +7,9 @@
     <script src="/assets/prism.min.js" data-manual></script>
     <script src="/assets/theme.js"></script>
     <link rel="stylesheet" href="/assets/studio.css" />
+    <link rel="stylesheet" href="/assets/monitor.css" />
     <link rel="stylesheet" href="/assets/team.css" />
+    <link rel="stylesheet" href="/assets/roles.css" />
     <link rel="stylesheet" href="/assets/guide.css" />
     <script defer src="/assets/guide.js"></script>
   </head>
@@ -176,6 +178,15 @@
                 placeholder="Describe what you want the agents to build or fix…"
               ></textarea>
             </div>
+            <label id="scenarioOption" for="scenario">Dry-run scenario
+              <select id="scenario">
+                <option value="standard">Standard plan</option>
+                <option value="knowledge">Two explorers → writer</option>
+                <option value="replan">Architecture discovery</option>
+                <option value="planner_quota">Planner quota pause</option>
+                <option value="budget">Replan limit</option>
+              </select>
+            </label>
             <div id="quotaWarning" role="status" hidden></div>
             <div class="row launch">
               <div class="tools">
@@ -202,9 +213,22 @@
                 </button>
               </div>
             </div>
+            <dialog id="resultReader" aria-labelledby="readerTitle">
+              <div class="row readerBar"><h2 id="readerTitle"></h2>
+                <button type="button" autofocus id="closeReader">Close</button>
+              </div>
+              <div id="readerBody" tabindex="0" role="region" aria-label="Task result"></div>
+            </dialog>
             <div id="activeRunTitle"></div>
             <div id="activeRunMeta" class="meta-line"></div>
+            <div id="lineage"></div>
+            <section id="adaptive" aria-label="Plan revisions and discoveries" hidden></section>
             <div id="graph"></div>
+            <div id="taskTools" hidden>
+              <button class="sm" data-expand="instructions">Expand all instructions</button>
+              <button class="sm" data-expand="taskResults">Show all results</button>
+              <button class="sm" data-expand="none">Collapse all</button>
+            </div>
             <div class="dag-grid" id="dagGrid">
               <div class="empty">
                 <div class="flow">
@@ -240,9 +264,52 @@
             </div>
             <div id="tab-timeline" style="display: none">No tasks yet.</div>
             <div id="tab-usage" style="display: none">No usage yet.</div>
-            <div id="tab-stream" class="log-box">Waiting for events…</div>
+            <div id="logFilters" hidden>
+              <input id="logSearch" type="search" aria-label="Search run events" placeholder="Search run events" />
+              <select id="logTask" aria-label="Filter by task"><option value="">All tasks</option></select>
+              <select id="logKind" aria-label="Filter by category">
+                <option value="">All categories</option><option>Info</option><option>Warning</option>
+                <option>Error</option><option>Tool</option><option>Response</option><option>Verification</option>
+              </select>
+              <label><input id="rawLog" type="checkbox" /> Raw JSON</label>
+              <button class="sm" id="expandLog" aria-pressed="false">Expand log</button>
+            </div>
+            <div id="tab-stream" class="log-box" tabindex="0" role="region" aria-label="Run events">Waiting for events…</div>
+            <div id="streamTools" hidden>
+              <div class="row" style="margin-top:8px">
+                <small id="logCount" role="status"></small>
+                <button class="sm" id="olderLog" hidden>Earlier events</button>
+                <button class="sm" id="latestLog">Jump to latest</button>
+                <button class="sm" id="copyFiltered">Copy filtered log</button>
+                <small id="copyLogStatus" role="status"></small>
+                <button type="button" class="sm" id="copyLog" data-action="copyLog">
+                  <svg class="ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <rect x="8" y="8" width="13" height="13" rx="2"/>
+                    <path d="M16 5V4a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h1"/>
+                  </svg>
+                  Copy full log
+                </button>
+              </div>
+              <textarea hidden readonly id="logFallback" aria-label="Full log ready to copy"></textarea>
+            </div>
             <div id="tab-diff" class="log-box" style="display: none">No changes yet.</div>
-            <div id="tab-verify" class="log-box" style="display: none">No verification output yet.</div>
+            <div id="tab-verify" style="display:none">
+              <div id="acceptance"></div>
+              <div id="verificationOutput" tabindex="0" role="region" aria-label="Verification report">No verification output yet.</div>
+              <div id="verificationTools" hidden>
+                <div class="row" style="margin-top:8px">
+                  <small id="copyVerificationStatus" role="status"></small>
+                  <button type="button" class="sm" id="copyVerification" data-action="copyVerification">
+                    <svg class="ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                      <rect x="8" y="8" width="13" height="13" rx="2"/>
+                      <path d="M16 5V4a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h1"/>
+                    </svg>
+                    Copy full report
+                  </button>
+                </div>
+                <textarea hidden readonly id="verificationFallback" aria-label="Full report ready to copy"></textarea>
+              </div>
+            </div>
             <div id="tab-yaml" class="log-box" style="display: none"></div>
           </section>
         </main>
@@ -259,15 +326,21 @@
             </div>
             <div class="registryActions">
               <button id="editProfile">Edit profile</button><button id="addProfile">+ Profile</button
-              ><button id="addRole">+ Role</button>
+              ><button id="manageRoles" aria-haspopup="dialog">Manage roles</button>
             </div>
             <div class="row roleHelp">
-              <small>Roles are shared across profiles.</small>
+              <strong>Assigned roles <span id="assignedCount"></span> <small id="assignedProfile"></small></strong>
               <button class="guideLink" data-guide="roles" aria-haspopup="dialog">Role guide</button>
             </div>
-            <div id="draftNote" hidden>Unsaved changes <button id="discardRoles">Discard</button></div>
+            <div id="draftNote" hidden><span id="draftMessage">Unsaved changes</span> <button id="discardRoles">Discard</button></div>
+            <div id="configConflict" hidden>
+              <details><summary>Review changes</summary><pre id="configChanges"></pre></details>
+              <button id="reloadSettings">Reload saved settings</button>
+            </div>
+            <small class="err" role="alert" id="reviewerWarning"></small>
+            <small id="roleStatus" role="status"></small>
             <div id="rolesContainer"></div>
-            <dialog id="profileEditor">
+            <dialog id="profileEditor" aria-labelledby="profileTitle">
               <form id="profileForm">
                 <div class="row">
                   <h2 id="profileTitle"></h2>
@@ -286,7 +359,11 @@
                 <fieldset>
                   <legend>Available workers</legend>
                   <div id="profileWorkers"></div>
+                  <small id="assignmentNote" hidden>Check agent instructions for references to previous role IDs. Studio keeps the text unchanged.</small>
                 </fieldset>
+                <label class="remember"><input id="requireReview" type="checkbox" />Require independent acceptance to merge</label>
+                <div id="profilePolicy"></div>
+                <label class="remember"><input id="requireVerification" type="checkbox" />Always require Studio verification in addition to the method above</label>
                 <label class="remember"><input id="isDefault" type="checkbox" />Default for new runs</label>
                 <div class="row">
                   <button id="deleteProfile" type="button" class="err">Delete profile</button
@@ -309,6 +386,46 @@
         </aside>
       </div>
     </div>
+    <dialog id="roleLibrary" aria-labelledby="libraryTitle">
+      <div class="libraryHeader">
+        <div><h2 id="libraryTitle" tabindex="-1">Role library</h2><small id="librarySubtitle"></small></div>
+        <button id="addRole" class="primary">+ Role</button>
+        <button id="closeLibrary" class="icon" aria-label="Close role library">
+          <svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#x"/></svg>
+        </button>
+      </div>
+      <div id="libraryBrowse">
+        <form id="roleFilters" role="search" aria-label="Find roles">
+          <input id="roleSearch" type="search" aria-label="Search roles" placeholder="Search by name, ID, provider or model" autocomplete="off" />
+          <label class="field">Provider<select id="filterProvider"></select></label>
+          <label class="field">Model<select id="filterModel"></select></label>
+          <label class="field">Assignment<select id="filterAssignment">
+            <option value="">All roles</option><option value="assigned">Assigned</option>
+            <option value="unassigned">Unassigned</option><option value="current">This profile</option>
+          </select></label>
+          <label class="field">Status<select id="filterStatus">
+            <option value="">All statuses</option><option value="enabled">Enabled</option><option value="disabled">Disabled</option>
+          </select></label>
+        </form>
+        <div class="row libraryCount"><strong id="libraryCount" role="status"></strong>
+          <button class="guideLink" id="clearRoleFilters">Clear filters</button></div>
+        <div id="libraryResults" tabindex="0" role="region" aria-label="Matching roles"></div>
+        <div class="libraryFooter"><small id="libraryStatus" role="status"></small>
+          <button id="libraryDone">Done</button><button class="save" data-action="saveRoleConfig">Save</button>
+        </div>
+      </div>
+      <div id="libraryEditor" hidden></div>
+    </dialog>
+    <dialog id="acceptDialog"><form id="acceptForm"></form></dialog>
+    <script src="/assets/inputs.js"></script>
+    <script src="/assets/roles.js"></script>
+    <script src="/assets/markdown-it.umd.min.js"></script>
+    <script src="/assets/adaptive.js"></script>
+    <script src="/assets/monitor.js"></script>
+    <script src="/assets/stream.js"></script>
+    <script src="/assets/verification.js"></script>
+    <script src="/assets/acceptance.js"></script>
+    <script src="/assets/corrections.js"></script>
     <script>
       let state = {
         config: null,
@@ -423,7 +540,12 @@
         ws.onmessage = (msg) => {
           if (msg.data === "pong") return;
           const data = JSON.parse(msg.data);
-          if (data.type === "run_state" && data.run) {
+          if (data.type === "hello" && state.activeRunId) {
+            loadRuns().catch(showError);
+            stream.more = true;
+            stream.failed = false;
+            selectRun(state.activeRunId).catch(showError);
+          } else if (data.type === "run_state" && data.run) {
             notifyRun(data.run);
             upsertRunSummary(data.run);
             if (state.activeRunId === data.run.id) {
@@ -431,10 +553,13 @@
               renderActiveRun();
               if (state.activeTab === "diff") loadDiff(data.run.id).catch(showError);
             }
+          } else if (data.type === "review_update") {
+            refreshRelated(data.parent).catch(showError);
           } else if (data.type === "event" && data.event) {
             if (state.activeRunId === data.event.run_id) {
+              if (data.event.id <= state.events.at(-1)?.id) return;
               state.events.push(data.event);
-              if (state.events.length > 300) state.events.shift();
+
               queueStream();
             }
           } else if (data.type === "run_deleted") {
@@ -442,12 +567,7 @@
           } else if (data.type === "quota_update") {
             renderQuotas(data.quotas);
           } else if (data.type === "config_updated") {
-            state.config = data.config;
-            savedConfig = structuredClone(data.config);
-            showQuotaWarning();
-            state.yaml = data.yaml;
-            renderRoles();
-            renderYaml();
+            receiveRoleConfig(data);
           }
         };
       }
@@ -462,7 +582,7 @@
           const detail = Array.isArray(body.detail)
             ? body.detail.map((err) => err.msg).join("\n")
             : body.detail;
-          throw new Error(detail || res.statusText);
+          throw Object.assign(new Error(detail || res.statusText), {status: res.status});
         }
         return res.json();
       }
@@ -476,6 +596,9 @@
         state.catalog = cfgData.model_catalog || {};
         state.providerModels = cfgData.provider_models || { antigravity: [], openai: [] };
         state.config = cfgData.config;
+        configRevision = cfgData.revision;
+        state.missionLimit = cfgData.mission_limit;
+        countCharacters($("goalInput"), state.missionLimit);
         savedConfig = structuredClone(state.config);
         restoreProject();
         showQuotaWarning();
@@ -596,7 +719,10 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
           .slice(0, 54);
         const stem = /^[a-z]/.test(base) ? base : "custom_" + base;
         let id = stem;
-        for (let i = 2; Object.hasOwn(registry, id); i++) id = stem + "_" + i;
+        for (let i = 2; Object.hasOwn(registry, id); i++) {
+          const suffix = "_" + i;
+          id = stem.slice(0, 64 - suffix.length) + suffix;
+        }
         return id;
       }
       function selectedRoles(config, id) {
@@ -655,21 +781,19 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
         markDraft();
       }
       function renderTeam(dirty) {
-        const { roles, profiles } = state.config;
-        const profile = profiles[selectedProfile];
-        const workers = profile.workers.filter((id) => roles[id].enabled);
-        const canWrite = workers.some((id) => roles[id].sandbox === "workspace-write");
-        const member = (id, assignment) => {
-          const role = roles[id];
+        const [planner, ...workers] = profileRoles(state.config, selectedProfile);
+        const canWrite = workers.some(({role}) => role.enabled && role.sandbox === "workspace-write");
+        const disabled = workers.filter(({role}) => !role.enabled).length;
+        const member = ({id, assignment, role}) => {
           const name = esc(roleLabel(id, role));
           const label = name.trim().toLowerCase() === assignment.toLowerCase() ? "" : name;
-          const provider = role.provider === "openai" ? "Codex" : "Antigravity";
-          const access = role.sandbox === "workspace-write" ? "Workspace write" : "Read-only";
+          const provider = esc(roleProvider(role.provider));
+          const access = roleAccess(role);
           return `<button class="teamMember" data-member="${esc(id)}" type="button"
             title="Open role settings for ${name}">
             ${logo(role.provider)}
             <span class="teamIdentity">
-              <span><b>${assignment}</b> ${label}</span>
+              <span><b>${assignment}</b> ${label}${role.enabled ? "" : " · Disabled"}</span>
               <small>${provider} · ${esc(role.model)}</small>
             </span>
             <span class="teamPolicy"><span>${esc(role.effort)}</span><small>${access}</small></span>
@@ -678,32 +802,21 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
         $("teamSummary").textContent = [
           "1 planner",
           workers.length + (workers.length === 1 ? " worker" : " workers"),
+          ...(disabled ? [disabled + " disabled"] : []),
           canWrite ? "Write enabled" : "Read-only",
           ...(dirty ? ["Unsaved changes"] : []),
         ].join(" · ");
-        $("teamTree").innerHTML = member(profile.planner, "Planner") +
-          `<div class="teamWorkers">${workers.map((id) => member(id, "Worker")).join("")}</div>`;
+        $("teamTree").innerHTML = member(planner) +
+          `<div class="teamWorkers">${workers.map(member).join("")}</div>`;
         $("teamOverview").hidden = false;
       }
       $("editTeam").onclick = () => editProfile(false);
       $("teamTree").onclick = (event) => {
         const member = event.target.closest("[data-member]");
         if (!member) return;
-        const panel = $("rolesContainer").querySelector(`details[data-name="${CSS.escape(member.dataset.member)}"]`);
-        panel.open = true;
-        panel.querySelector("summary").focus({ preventScroll: true });
-        panel.scrollIntoView({ block: "nearest" });
+        openRole(member.dataset.member, member);
       };
-      function markDraft() {
-        const dirty = JSON.stringify(state.config) !== JSON.stringify(savedConfig);
-        renderTeam(dirty);
-        $("draftNote").hidden = !dirty;
-        $("discardRoles").hidden = !dirty;
-      }
-      $("discardRoles").onclick = () => {
-        state.config = structuredClone(savedConfig);
-        renderRoles();
-      };
+      initRoleLibrary();
       function editProfile(create) {
         const { profiles, roles } = state.config;
         const original = profiles[selectedProfile];
@@ -713,25 +826,34 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
         $("profileTitle").textContent = create ? "New profile" : "Edit profile";
         $("profileName").value = create ? "" : original.name;
         plannerSelect.innerHTML = profileOptions(
-          planners.map(([id, r]) => [id, roleLabel(id, r)]),
+          planners.map(([id, r]) => [id, roleLabel(id, r) + " · " + id]),
           original.planner,
         );
+        $("requireReview").checked = !create && original.require_review;
+        $("profilePolicy").innerHTML = policyFields(create ? {} : original);
+        $("requireVerification").checked = !create && original.require_verification;
         $("isDefault").checked = !create && state.config.default_profile === selectedProfile;
         $("isDefault").disabled = $("isDefault").checked;
         $("deleteProfile").hidden = create || Object.keys(profiles).length === 1;
         const members = new Set(original.workers);
+        $("assignmentNote").hidden = true;
         function draw() {
           $("profileWorkers").innerHTML = Object.entries(roles)
             .filter(([id]) => id !== plannerSelect.value)
             .map(
               ([id, r]) =>
-                `<label><input type="checkbox" value="${esc(id)}" ${members.has(id) ? "checked" : ""}>${logo(r.provider)}<span>${esc(roleLabel(id, r))}<small>${esc(r.model)} · ${r.enabled ? esc(r.sandbox) : "Disabled"}</small></span></label>`,
+                `<label><input type="checkbox" value="${esc(id)}" ${members.has(id) ? "checked" : ""}>${logo(r.provider)}<span>${esc(roleLabel(id, r))}<small>${esc(id)} · ${esc(r.model)} · ${r.enabled ? esc(r.sandbox) : "Disabled"}${r.reviewer ? " · Independent reviewer" : ""}</small></span></label>`,
             )
             .join("");
         }
-        $("profileWorkers").onchange = (e) =>
+        $("profileWorkers").onchange = (e) => {
           e.target.checked ? members.add(e.target.value) : members.delete(e.target.value);
-        plannerSelect.onchange = draw;
+          $("assignmentNote").hidden = false;
+        };
+        plannerSelect.onchange = () => {
+          $("assignmentNote").hidden = false;
+          draw();
+        };
         draw();
         $("profileForm").onsubmit = (e) => {
           e.preventDefault();
@@ -740,8 +862,14 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
           const workers = [...members].filter((k) => k !== planner);
           if (!name || !workers.some((k) => roles[k].enabled))
             return alert("Enter a name and select at least one enabled worker.");
+          if ($("requireReview").checked && !workers.some(k => eligibleReviewer(roles[k])))
+            return alert("Assign an enabled read-only independent reviewer as a worker in " + name + ".");
           if (create) selectedProfile = keyFor(name, profiles);
-          profiles[selectedProfile] = { name, planner, workers };
+          profiles[selectedProfile] = {
+            name, planner, workers, ...readPolicy($("profileForm")),
+            require_review: $("requireReview").checked,
+            require_verification: $("requireVerification").checked,
+          };
           if ($("isDefault").checked) state.config.default_profile = selectedProfile;
           $("profileEditor").close();
           renderRoles();
@@ -759,176 +887,7 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
         $("profileEditor").close();
         renderRoles();
       };
-      function addRole(source) {
-        const c = state.config,
-          p = c.profiles[selectedProfile];
-        const name = prompt(
-          source ? "Name the duplicate" : "New role name",
-          source ? roleLabel(source, c.roles[source]) + " copy" : "",
-        )?.trim();
-        if (!name) return;
-        const id = keyFor(name, c.roles);
-        const r = structuredClone(c.roles[source || p.workers.find((k) => c.roles[k].enabled) || p.planner]);
-        if (!source) {
-          r.description = "";
-          r.instructions = "";
-          r.sandbox = "read-only";
-          r.escalate_to = [];
-        }
-        c.roles[id] = { ...r, name, enabled: true };
-        p.workers.push(id);
-        renderRoles();
-        const panel = $("rolesContainer").querySelector(`[data-name="${id}"]`);
-        panel.open = true;
-        panel.querySelector("input").focus();
-      }
-      $("addRole").onclick = () => addRole();
-      $("rolesContainer").onclick = (e) => {
-        const action = e.target.closest("[data-role-action]")?.dataset.roleAction;
-        if (!action) return;
-        const id = e.target.closest("details").dataset.name;
-        const { profiles, roles } = state.config;
-        if (action === "copy") return addRole(id);
-        const affected = Object.values(profiles).filter((p) => p.planner === id || p.workers.includes(id));
-        if (affected.some((p) => p.planner === id))
-          return alert(
-            "Assign a different planner first in: " +
-              affected
-                .filter((p) => p.planner === id)
-                .map((p) => p.name)
-                .join(", "),
-          );
-        if (roles[id].enabled && affected.some((p) => !p.workers.some((k) => k !== id && roles[k].enabled)))
-          return alert("Each profile needs an enabled worker. Add a replacement first.");
-        if (action === "toggle") roles[id].enabled = !roles[id].enabled;
-        else {
-          if (!confirm("Remove " + roleLabel(id, roles[id]) + " from the registry and all profiles?")) return;
-          for (const p of affected) p.workers = p.workers.filter((k) => k !== id);
-          delete roles[id];
-        }
-        renderRoles();
-      };
-      $("rolesContainer").oninput = (e) => {
-        const { role, field } = e.target.dataset;
-        if (["name", "description", "instructions"].includes(field)) {
-          state.config.roles[role][field] = e.target.value;
-          e.target.closest("details").querySelector("strong").textContent = roleLabel(
-            role,
-            state.config.roles[role],
-          );
-          markDraft();
-        }
-      };
-
       $("closeProfile").onclick = () => $("profileEditor").close();
-      function renderRoles() {
-        if (state.config) updateProfiles();
-        if (!state.config) return;
-        const expanded = new Set(
-          [...document.querySelectorAll("details[open]")].map((el) => el.dataset.name),
-        );
-        const html = Object.entries(state.config.roles)
-          .map(([name, r]) => {
-            const p = state.config.profiles[selectedProfile];
-            const badge = !r.enabled
-              ? "Disabled"
-              : p.planner === name
-                ? "Planner"
-                : p.workers.includes(name)
-                  ? "Worker"
-                  : "Outside profile";
-            const models = [...(state.providerModels[r.provider] || [])];
-            if (!models.includes(r.model)) models.unshift(r.model);
-            const efforts = state.catalog[r.model] || ["low", "medium", "high", "xhigh"];
-            return `
-          <details data-name="${esc(name)}" ${expanded.has(name) ? "open" : ""}>
-            <summary>${logo(r.provider)}<span><strong>${esc(roleLabel(name, r))}</strong><small>${badge} · ${esc(r.model)}</small></span><em>${esc(r.effort)}</em><svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#chevron-down"/></svg></summary>
-            <label class="field">Role name · ${esc(name)}<input type="text" data-role="${esc(name)}" data-field="name" value="${esc(r.name)}" maxlength="64"></label>
-            <label class="field">Responsibility shown to planner<textarea data-role="${esc(name)}" data-field="description" maxlength="500" rows="2">${esc(r.description)}</textarea></label>
-            <label class="field">Agent instructions<textarea data-role="${esc(name)}" data-field="instructions" maxlength="8000" rows="3">${esc(r.instructions)}</textarea></label>
-            <div class="grid-2">
-              <label class="field">Provider
-                <select data-role="${esc(name)}" data-field="provider">
-                  <option value="antigravity" ${r.provider === "antigravity" ? "selected" : ""}>Antigravity (agy)</option>
-                  <option value="openai" ${r.provider === "openai" ? "selected" : ""}>OpenAI (codex)</option>
-                </select>
-              </label>
-              <label class="field">Pinned Model
-                <select data-role="${esc(name)}" data-field="model">
-                  ${models.map((m) => `<option value="${esc(m)}" ${r.model === m ? "selected" : ""}>${esc(m)}</option>`).join("")}
-                </select>
-              </label>
-              <label class="field">Base Effort
-                <select data-role="${esc(name)}" data-field="effort">
-                  ${efforts.map((e) => `<option value="${esc(e)}" ${r.effort === e ? "selected" : ""}>${esc(e)}</option>`).join("")}
-                </select>
-              </label>
-              <label class="field">Sandbox
-                <select data-role="${esc(name)}" data-field="sandbox" ${Object.values(state.config.profiles).some((profile) => profile.planner === name) ? 'disabled title="Planners must stay read-only"' : ""}>
-                  <option value="read-only" ${r.sandbox === "read-only" ? "selected" : ""}>read-only</option>
-                  <option value="workspace-write" ${r.sandbox === "workspace-write" ? "selected" : ""}>workspace-write</option>
-                </select>
-              </label>
-            </div>
-            <label class="field" style="margin-top:6px;">Escalation Ladder (comma-separated, same model)
-              <input type="text" value="${esc((r.escalate_to || []).join(", "))}" data-role="${esc(name)}" data-field="escalate_to" placeholder="high, xhigh" />
-            </label>
-          <button class="guideLink" data-guide="effort" aria-haspopup="dialog">How to choose effort</button><div class="registryActions"><button data-role-action="copy">Duplicate</button><button data-role-action="toggle">${r.enabled ? "Disable" : "Enable"}</button><button data-role-action="remove">Delete</button></div>
-          </details>
-        `;
-          })
-          .join("");
-        $("rolesContainer").innerHTML = html;
-      }
-
-      function onRoleChange(roleName, field, val) {
-        const r = state.config.roles[roleName];
-        if (field === "provider") {
-          const model = state.providerModels[val]?.[0];
-          if (!model || !state.catalog[model]?.length) {
-            renderRoles();
-            alert("No models available for this provider. Recheck setup before changing providers.");
-            return;
-          }
-          r.provider = val;
-          r.model = model;
-          const allowed = state.catalog[r.model] || ["low", "medium", "high"];
-          if (!allowed.includes(r.effort)) r.effort = allowed[0];
-          r.escalate_to = (r.escalate_to || []).filter((x) => allowed.includes(x));
-        } else if (field === "model") {
-          r.model = val;
-          const allowed = state.catalog[r.model] || ["low", "medium", "high"];
-          if (!allowed.includes(r.effort)) r.effort = allowed[0];
-          r.escalate_to = (r.escalate_to || []).filter((x) => allowed.includes(x));
-        } else if (field === "escalate_to") {
-          r.escalate_to = val
-            .split(",")
-            .map((s) => s.trim())
-            .filter(Boolean);
-        } else {
-          r[field] = val;
-        }
-        if (["model", "provider", "effort"].includes(field)) {
-          const levels = state.catalog[r.model] || [];
-          r.escalate_to = (r.escalate_to || []).filter((x) => levels.indexOf(x) > levels.indexOf(r.effort));
-        }
-        renderRoles();
-      }
-
-      async function saveRoleConfig() {
-        try {
-          const data = await api("/api/config", { method: "PUT", body: JSON.stringify(state.config) });
-          state.config = data.config;
-          savedConfig = structuredClone(data.config);
-          showQuotaWarning();
-          state.yaml = data.yaml;
-          renderYaml();
-          renderRoles();
-          alert("Saved roles and profiles to orchestrator.yaml");
-        } catch (e) {
-          alert("Config validation error: " + e.message);
-        }
-      }
 
       async function loadRuns() {
         const data = await api("/api/runs");
@@ -945,9 +904,44 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
 
       function statusPillClass(st) {
         if (st === "SUCCEEDED") return "ok";
+        if (st?.includes("REPLAN")) return "warn";
         if (st === "PAUSED_QUOTA" || st === "AWAITING_APPROVAL" || st === "OVERLOAD_BACKOFF") return "warn";
         if (st === "FAILED") return "err";
         return "";
+      }
+
+      const human = (value) => value === "ACCEPT_FOR_CONFINED_VERIFICATION"
+        ? "accepted for confined verification"
+        : (value || "UNKNOWN").toLowerCase().replaceAll("_", " ");
+      function resultTone(value) {
+        if (["PASSED", "ACCEPTED", "SUCCEEDED"].includes(value)) return "ok";
+        if (["FAILED", "ERROR", "TIMED_OUT", "BLOCKED", "CHANGES_REQUIRED"].includes(value)) return "err";
+        if (["NOT_CONFIGURED", "NOT_PLANNED", "SIMULATED"].includes(value)) return "";
+        return "warn";
+      }
+      function resultLabel(label, value) {
+        return `<span class="result ${resultTone(value)}">${esc(label)} ${esc(human(value))}</span>`;
+      }
+      function reviewLabel(summary) {
+        return resultLabel("Independent review", summary.review_verdict || summary.review_status);
+      }
+      function runResults(run) {
+        const s = run.summary;
+        if (!s) return "";
+        const changes = run.source_changes == null ? "unknown" : run.source_changes ? "yes" : "none";
+        return `<div class="runResults">
+          ${s.implementation === "NOT_PLANNED" ? "" : resultLabel("Implementation", s.implementation)}
+          <span>${resultLabel("Studio verification", s.verification_status)}${s.checks_configured ? ` · ${s.checks_passed}/${s.checks_configured} configured checks passed` : ""}</span>
+          ${s.checks_passed > s.checks_at_checkpoint ? '<span class="warn">Some checks lack evidence at this checkpoint</span>' : ""}
+          ${run.simulate || run.review_of || (s.policy.verification_mode === "none" && !run.acceptance_history?.length && s.implementation === "NOT_PLANNED") ? "" : `<span>${resultLabel("External verification", s.external_status)}${run.acceptance_history?.some(i => i.kind === "evidence") ? " · operator reported" : ""}</span>
+          `}
+          ${run.simulate || run.review_of ? "" : resultLabel("Engineering acceptance ·", s.acceptance)}
+          <span>${reviewLabel(s)}${s.review_count ? ` · ${s.review_count} completed` : ""}</span>
+          ${run.simulate || s.implementation === "NOT_PLANNED" ? "" : `<span>Source changes at checkpoint · ${changes}</span>`}
+          ${!s.merge_allowed && !run.simulate && !run.review_of && (s.require_review || s.policy.verification_mode !== "none")
+            ? `<span>Required · ${[s.require_review && "independent acceptance", s.policy.verification_mode !== "none" && esc(s.policy.verification_mode) + " verification"].filter(Boolean).join(" · ")}</span>` : ""}
+          ${mergeSummary(s)}
+        </div>`;
       }
 
       function renderRunList() {
@@ -957,15 +951,20 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
               (r) => `
         <div class="historyEntry"><button class="run-item ${state.activeRunId === r.id ? "active" : ""}" data-run="${esc(r.id)}">
           <div class="run-item-top">
-            <span class="mono" style="font-weight:700;">${esc(r.display_name || r.id)}</span>
-            <span class="pill ${statusPillClass(r.status)}">${esc(r.status)}</span>
+            <span class="mono" style="font-weight:700;">${esc(runTitle(r))}</span>
+            <span class="pill ${statusPillClass(r.status)}">Orchestration ${esc(human(r.status))}</span>
           </div>
-          <div class="run-goal">${esc(r.goal)}</div>
+          <div class="run-goal">${esc(r.id)} · ${esc(r.summary?.acceptance ? "Acceptance " + human(r.summary.acceptance) : r.profile_name)}</div>
+          ${r.lineage ? `<small>Correction ${r.lineage.generation} · from ${esc(r.lineage.start_sha.slice(0,10))}</small>` :
+            r.review_of ? `<small>Independent review · ${esc(r.review_of)}</small>` :
+            r.corrections?.length ? "<small>Original implementation · corrections linked</small>" : ""}
+          ${r.summary ? `<small>${resultLabel("Verification", r.summary.verification_status)} · ${reviewLabel(r.summary)}
+            ${r.summary.policy.verification_mode !== "none" || r.revision ? " · " + resultLabel("External", r.summary.external_status) : ""}</small>` : ""}
         </button>
         <div class="historyActions" data-id="${esc(r.id)}">
           <small>${r.simulate ? "Dry run" : "Live"} · ${esc(r.profile_name || "Legacy")}</small>
           <button data-op="rename">${icon("pencil")}Rename</button>
-          ${["FAILED", "SUCCEEDED"].includes(r.status) ? `<button data-op="retry">${icon("rotate-cw")}Retry</button><button data-op="delete">${icon("trash-2")}Delete</button>` : ""}
+          ${!r.review_of && ["FAILED", "SUCCEEDED"].includes(r.status) ? `<button data-op="retry" title="New run from the current repository HEAD">${icon("rotate-cw")}Retry</button>${r.revision || r.lineage || r.corrections?.length ? "" : `<button data-op="delete">${icon("trash-2")}Delete</button>`}` : ""}
         </div></div>
       `,
             )
@@ -973,22 +972,38 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
           `<div class="empty"><svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#inbox"/></svg> No runs yet</div>`;
       }
 
+      async function refreshRelated(id) {
+        const data = await api("/api/runs/" + encodeURIComponent(id));
+        upsertRunSummary(data.run);
+        if (state.activeRunId === id) {
+          state.activeRun = data.run;
+          renderActiveRun();
+        }
+      }
+      let selectionVersion = 0;
       async function selectRun(runId) {
-        focusStep = null;
+        const version = ++selectionVersion;
+        const data = await api("/api/runs/" + encodeURIComponent(runId));
+        if (version !== selectionVersion) return;
+        if (state.activeRunId !== runId) {
+          focusStep = null;
+          state.approvalOverrides = {};
+          $("tab-diff").dataset.scope = "cumulative";
+          $("tab-diff").textContent = "Loading changes…";
+          $("tab-timeline").textContent = "";
+          $("graph").replaceChildren();
+          resetStream(data.events || []);
+        } else mergeEvents(data.events || []);
         state.activeRunId = runId;
-        state.approvalOverrides = {};
-        const data = await api(`/api/runs/${runId}`);
-        if (state.activeRunId !== runId) return;
         state.activeRun = data.run;
-        state.events = data.events || [];
-        renderRunList();
+        upsertRunSummary(data.run);
         renderActiveRun();
         renderStream();
-        renderVerifyTab();
         if (state.activeTab === "diff") loadDiff(runId).catch(showError);
       }
 
       async function launchRun() {
+        if (!$("goalInput").reportValidity()) return;
         if (!$("goalInput").value.trim()) return $("goalInput").focus();
         try {
           const body = {
@@ -998,6 +1013,7 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
             require_approval: $("chkApproval").checked,
             simulate: $("chkSimulate").checked,
             simulate_quota_pause: $("chkSimPause").checked,
+            ...($("chkSimulate").checked && $("scenario").value !== "standard" ? {scenario: $("scenario").value} : {}),
           };
           const data = await startChecked(body);
           if (!data) return;
@@ -1040,32 +1056,37 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
       }
 
       async function mergeRun(squash = false) {
-        if (!state.activeRun) return;
+        const run = state.activeRun;
+        if (!run?.summary?.merge_allowed) return;
+        const s = run.summary;
+        if (!confirm(`${squash ? "Squash" : "Merge"} ${run.branch_name} into ${run.base_branch || "(unrecorded branch)"}?\nVerification ${human(s.verification_status)}\nExternal verification ${human(s.external_status)}\nIndependent review ${human(s.review_verdict || s.review_status)}\nInspect the diff and any agent findings first.`)) return;
         try {
-          const run = state.activeRun;
-          if (!run.simulate && !confirm(`${squash ? "Squash" : "Merge"} ${run.branch_name} into ${run.base_branch || "(unrecorded branch)"}? Review the Diff warnings first.`)) return;
-          const res = await api(`/api/runs/${run.id}/merge?squash=${squash}`, { method: "POST" });
+          const res = await api(`/api/runs/${run.id}/merge?squash=${squash}`, { method: "POST", body: JSON.stringify(runBinding(run)) });
           alert(res.message);
         } catch (e) {
           alert("Merge failed: " + e.message);
+          if (state.activeRunId === run.id) await selectRun(run.id);
         }
       }
 
       function renderActiveRun() {
         const r = state.activeRun;
         if (!r) return;
-        $("activeRunTitle").innerHTML =
-          `${esc(r.display_name || r.id)} · <span style="color:var(--text);text-transform:none;letter-spacing:0;">${esc(r.goal)}</span>`;
-
+        renderHeading(r);
+        renderAdaptive(r);
+        const steps = monitorSteps(r);
+        const completed = steps.filter(step => step.status === "SUCCEEDED").length;
         const actions = [];
         if (r.status === "AWAITING_APPROVAL") {
           actions.push(`<button class="sm ok" data-action="approveRun">Approve &amp; Execute Plan</button>`);
         }
-        if (["PAUSED_QUOTA", "RECOVERED"].includes(r.status)) {
+        if (["PAUSED_QUOTA", "REPLAN_PAUSED_QUOTA", "RECOVERED"].includes(r.status)) {
           actions.push(`<button class="sm warn" data-action="resumeRun">Verify Quota &amp; Resume</button>`);
         }
-        if (r.status === "SUCCEEDED") {
-          actions.push(`<button class="sm ok" data-action="mergeRun">Merge Branch</button><button class="sm" data-action="squashRun">Squash Merge</button>`);
+        if (r.summary?.can_record || r.review_of)
+          actions.push(`<button class="sm" data-tab="verify">Evidence &amp; review</button>`);
+        if (r.summary?.merge_allowed) {
+          actions.push(`<button class="sm" data-action="mergeRun">Merge Branch</button><button class="sm" data-action="squashRun">Squash Merge</button>`);
         }
         if (!["SUCCEEDED", "FAILED"].includes(r.status)) {
           actions.push(`<button class="sm err" data-action="cancelRun">Cancel</button>`);
@@ -1073,71 +1094,23 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
         $("activeRunActions").innerHTML = actions.join("");
 
         $("activeRunMeta").innerHTML = `
-        <span class="pill ${statusPillClass(r.status)}">${esc(r.status)}</span>
+        <span class="pill ${statusPillClass(r.status)}">Orchestration ${esc(human(r.status))}</span>
         ${r.simulate ? '<span class="pill">DRY-RUN</span>' : ""}
         ${r.profile_name ? `<span class="pill">${esc(r.profile_name)}</span>` : ""}
         ${r.branch_name ? `<span class="pill mono">branch: ${esc(r.branch_name)}</span>` : ""}
-        ${r.worktree_path ? `<span class="pill mono">worktree: ${esc(r.worktree_path)}</span>` : ""}
-        ${r.wip_commit_sha ? `<span class="pill mono">WIP: ${esc(r.wip_commit_sha.slice(0, 8))}</span>` : ""}
+        <span title="${esc(r.worktree_path)}">${completed} / ${steps.length} complete</span>
+        ${!r.simulate && r.base_sha ? `<span class="mono" title="${esc(r.base_sha)}">Baseline ${esc(r.base_sha.slice(0, 10))}</span>` : ""}
+        ${!r.simulate && r.wip_commit_sha ? `<span class="mono" title="${esc(r.wip_commit_sha)}">Checkpoint ${esc(r.wip_commit_sha.slice(0, 10))}</span>` : ""}
+        ${runResults(r)}
+        ${r.error ? `<span class="err">${esc(r.error)}</span>` : ""}
       `;
 
-        const steps = monitorSteps(r);
+        retainDetails("lineage", r.id, () => renderLineage(r));
         renderGraph(steps);
         renderUsage(r.steps || [], r.simulate);
         if (state.activeTab === "timeline") renderTimeline();
-        if (!steps.length) {
-          $("dagGrid").innerHTML =
-            `<div style="color:var(--muted);">${r.error ? "Error: " + esc(r.error) : "Waiting for planner output..."}</div>`;
-        } else {
-          $("dagGrid").innerHTML = steps
-            .filter((s) => !focusStep || s.task_id === focusStep)
-            .map((s) => {
-              const u = s.token_usage || {};
-              const cachePill =
-                u.total_tokens > 0
-                  ? `<span class="pill ok">${u.total_tokens.toLocaleString()} tokens · ${cacheRate(s)} cached</span>`
-                  : "";
-              const allowedEff = state.catalog[s.model] || ["low", "medium", "high", "xhigh"];
-              const effortControl =
-                s.status === "AWAITING_APPROVAL"
-                  ? `<select class="mono" data-task="${esc(s.task_id)}">
-                ${allowedEff.map((e) => `<option value="${esc(e)}" ${(state.approvalOverrides[s.task_id] || s.effort) === e ? "selected" : ""}>effort=${esc(e)}</option>`).join("")}
-               </select>`
-                  : `<span class="pill mono">effort=${esc(s.effort)}</span>`;
-
-              const idPrefix =
-                s.task_id === "plan" || s.task_id.trim().toLowerCase() === s.title.trim().toLowerCase()
-                  ? ""
-                  : `<span class="mono">${esc(s.task_id)}</span> `;
-              const pauseBox =
-                s.status === "PAUSED_QUOTA"
-                  ? `<div class="pause-banner"><strong>PAUSED_QUOTA</strong>: ${esc(s.pause_reason || "Waiting for reset")}<br/><span class="mono">wake_at: ${esc(s.wake_at || "manual")}</span></div>`
-                  : s.pause_reason
-                    ? `<div style="color:var(--err);font-size:11.5px;">${esc(s.pause_reason)}</div>`
-                    : "";
-
-              return `
-            <div class="step-card ${esc(s.status)}">
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
-                <strong>${idPrefix}${esc(s.title)}</strong>
-                <span class="pill ${statusPillClass(s.status)}">${esc(s.status)}</span>
-              </div>
-              <div class="meta-line">
-                <span class="pill ${s.provider === "antigravity" ? "agy" : "oai"}">${logo(s.provider)} ${esc(s.model)}</span>
-                ${effortControl}
-                <span class="pill mono">${esc(s.sandbox)}</span>
-                ${s.attempt > 0 ? `<span class="pill mono">attempt ${s.attempt}</span>` : ""}
-                ${cachePill}
-              </div>
-              <div style="font-size:12px;color:var(--muted);">${esc(s.goal)}</div>
-              ${s.verify_cmd ? `<div class="mono" style="font-size:11px;color:var(--accent);">verify: ${esc(s.verify_cmd)}</div>` : ""}
-              ${pauseBox}
-            </div>
-          `;
-            })
-            .join("");
-        }
-        renderVerifyTab();
+        renderTasks(r, steps);
+        if (state.activeTab === "verify") renderVerifyTab();
       }
 
       const icon = (name) =>
@@ -1147,12 +1120,15 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
       function removeHistory(id) {
         state.runs = state.runs.filter((r) => r.id !== id);
         if (state.activeRunId === id) {
+          selectionVersion++;
           state.activeRunId = state.activeRun = null;
-          state.events = [];
+          resetStream([]);
+          $("taskTools").hidden = true;
           state.approvalOverrides = {};
           focusStep = null;
-          for (const key of ["activeRunTitle", "activeRunActions", "activeRunMeta", "graph"])
+          for (const key of ["activeRunTitle", "activeRunActions", "activeRunMeta", "graph", "lineage", "adaptive"])
             $(key).replaceChildren();
+          $("resultReader").close();
           $("dagGrid").innerHTML = initialGrid;
           $("tab-diff").textContent = "No changes yet.";
           $("tab-timeline").textContent = "No tasks yet.";
@@ -1197,7 +1173,7 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
             const mode = r.simulate ? "dry run" : "LIVE run using subscription quota";
             if (
               !confirm(
-                `Start a new ${mode} using current settings for ${state.config.profiles[retryProfile].name}?\n${r.repo_path}\n${r.goal}`,
+                `Retry starts from the repository’s current HEAD with the same objective. Use Start corrective run to continue a rejected checkpoint.\nStart a new ${mode} using current settings for ${state.config.profiles[retryProfile].name}?\n${r.repo_path}\n${r.goal}`,
               )
             )
               return;
@@ -1233,7 +1209,7 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
       }
       $("expandRun").onclick = expandMonitor;
       document.addEventListener("keydown", (e) => {
-        if (e.key === "Escape" && document.body.classList.contains("monitorOpen")) expandMonitor();
+        if (e.key === "Escape" && !document.querySelector("dialog[open]") && document.body.classList.contains("monitorOpen")) expandMonitor();
       });
 
       const moving = new Set(["RUNNING", "VERIFICATION_GATE", "PREFLIGHT"]);
@@ -1266,6 +1242,7 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
           return;
         }
         const scroll = graph.querySelector(".graphScroll")?.scrollLeft || 0;
+        const node = graph.contains(document.activeElement) ? document.activeElement.dataset.node : null;
         const positions = new Map(),
           columns = [];
         // Resolve layers from dependencies, even when the plan arrives out of order.
@@ -1293,7 +1270,7 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
           pos.x = pos.level * 204;
           pos.y = 19 + 94 * (pos.row + (rows - columns[pos.level].length) / 2);
         }
-        for (const s of steps) {
+        for (const s of columns.flat()) {
           const { x, y } = positions.get(s.task_id);
           for (const id of s.depends_on) {
             const from = positions.get(id),
@@ -1307,21 +1284,23 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
             edges += `<path class="${moving.has(s.status) || moving.has(steps.find((step) => step.task_id === id)?.status) ? "flowing" : ""} ${focusStep === id || focusStep === s.task_id ? "linked" : ""}" d="${path}" marker-end="url(#arrow)"/>`;
           }
           const label = s.status.replaceAll("_", " ").toLowerCase();
-          nodes += `<button class="node ${esc(s.status)}" style="left:${x}px;top:${y}px" data-node="${esc(s.task_id)}" aria-pressed="${focusStep === s.task_id}" title="${esc(s.title)} · Depends on: ${esc(s.depends_on.join(", ") || "none")}">
-   <span>${logo(s.provider)}${s.task_id === "plan" ? "" : esc(s.task_id) + " · "}${esc(s.role_name || s.role.replaceAll("_", " "))}</span><strong>${esc(s.title)}</strong><small>${esc(label)}</small></button>`;
+          const dependency = s.depends_on.length ? "After " + s.depends_on.join(", ") : "No dependencies";
+          nodes += `<button class="node ${esc(s.status)}" style="left:${x}px;top:${y}px;order:${positions.get(s.task_id).level}" data-node="${esc(s.task_id)}" aria-pressed="${focusStep === s.task_id}" title="${esc(s.title)} · Depends on: ${esc(s.depends_on.join(", ") || "none")}">
+   <span>${logo(s.provider)}${s.task_id === "plan" ? "" : esc(s.task_id) + " · "}${esc(s.role_name || s.role.replaceAll("_", " "))}</span><strong>${esc(s.title)}</strong><small>${s.plan_version > 1 ? "v" + esc(s.plan_version) + " · " : ""}${esc(label)} · ${taskKind(s)}</small><small class="nodeDeps">${esc(dependency)}</small></button>`;
         }
         graph.innerHTML = `<div class="row"><b>Task graph</b><progress max="${steps.length}" value="${done}"></progress><small>${done} / ${steps.length} complete</small><button class="icon" data-node="">All tasks</button></div>
  <div class="graphScroll"><div class="plot" style="width:${width}px;height:${height}px"><svg width="${width}" height="${height}"><defs><marker id="arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><polygon points="0,0 6,3 0,6" fill="var(--muted)"/></marker></defs>${edges}</svg>${nodes}</div></div>`;
         graph.querySelector(".graphScroll").scrollLeft = scroll;
+        if (node != null) graph.querySelector(`[data-node="${CSS.escape(node)}"]`)?.focus({preventScroll:true});
       }
       $("graph").onclick = (e) => {
         const el = e.target.closest("[data-node]");
         if (!el) return;
         focusStep = el.dataset.node === focusStep ? null : el.dataset.node || null;
         renderActiveRun();
-        $("graph")
-          .querySelector(focusStep ? "[aria-pressed=true]" : "button[data-node]")
-          ?.focus({ preventScroll: true });
+        const target = focusStep ? $("dagGrid").querySelector(".selected") : $("graph").querySelector("[data-node]");
+        target?.focus({preventScroll:true});
+        target?.scrollIntoView({block:"nearest"});
       };
 
       function cacheRate(step) {
@@ -1332,9 +1311,9 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
         return total ? ((100 * cached) / total).toFixed(1) + "%" : "-";
       }
       function renderUsage(steps, simulated) {
-        const fmt = (n) => (n || 0).toLocaleString();
+        const fmt = (n) => n == null ? "—" : n.toLocaleString();
         $("tab-usage").innerHTML =
-          `<div class="row"><b>${simulated ? "Simulated usage" : "Agent usage"}</b><strong>${fmt(steps.reduce((n, s) => n + (s.token_usage?.total_tokens || 0), 0))} total tokens</strong></div>
+          `<div class="row"><b>${simulated ? "Simulated usage" : "Agent usage"}</b><strong>${fmt(steps.reduce((n, s) => n + (s.token_usage?.total_tokens || 0), 0))} reported tokens</strong></div>
  <table><thead><tr><th>Agent</th><th>Input</th><th>Output</th><th>Cached</th><th>Cache hit</th><th>Total</th></tr></thead><tbody>${steps
    .map((s) => {
      const u = s.token_usage || {};
@@ -1342,7 +1321,7 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
    })
    .join(
      "",
-   )}</tbody></table><small>Totals use reported input and output across attempts. Cache hits show the share of input served from cache.</small>`;
+   )}</tbody></table><small>Totals include reported input and output across attempts. Missing reports are excluded. Cache hits show the share of input served from cache.</small>`;
       }
 
       function eventMessage(ev) {
@@ -1369,12 +1348,14 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
                 .filter(Boolean)
                 .join(" · ")
             );
+          case "verification_started":
+            return "Verification running · " + p.verify_cmd;
           case "verification_result":
-            return (
-              (p.passed ? "Passed" : "Failed") + " · " + (p.verify_cmd || "Verification") + "\n" + p.output
-            );
+            return "Verification " + human(p.status) + (p.output ? "\n" + p.output : "");
+          case "review_result":
+            return "Independent review " + human(p.verdict);
           case "paused_quota":
-            return (p.reason || "Quota unavailable") + " · next check " + p.wake_at;
+            return (p.reason || "Quota unavailable") + (p.wake_at ? " · next check " + p.wake_at : "");
           case "effort_escalated":
             return "Retrying at " + p.to_effort + " effort";
           case "turn_completed":
@@ -1385,59 +1366,12 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
               .join(" · ");
         }
       }
-      let frame;
-      function queueStream() {
-        if (!frame)
-          frame = requestAnimationFrame(() => {
-            frame = null;
-            if (state.activeTab === "stream") renderStream();
-          });
-      }
-      function renderStream() {
-        const box = $("tab-stream");
-        const follow =
-          box.dataset.run !== state.activeRunId || box.scrollHeight - box.clientHeight - box.scrollTop < 40;
-        box.dataset.run = state.activeRunId;
-        box.innerHTML =
-          state.events
-            .map((ev) => {
-              const msg = eventMessage(ev);
-              const tone =
-                ev.payload?.error || ev.payload?.passed === false
-                  ? "diff-del"
-                  : ev.payload?.passed
-                    ? "diff-add"
-                    : "";
-              return `<div class="ev-line"><span class="ev-ts">${esc((ev.created_at || "").slice(11, 19))}</span><span class="ev-kind">${esc(ev.step_id?.split(":").pop() || "run")}</span><span class="${tone}">${esc(msg)}</span></div>`;
-            })
-            .join("") || "Waiting for events…";
-        if (follow) box.scrollTop = box.scrollHeight;
+      function streamFields(ev) {
+        return [(ev.created_at || "").slice(11, 19), ev.step_id?.split(":").pop() || "run", eventMessage(ev)];
       }
 
-      function renderVerifyTab() {
-        const r = state.activeRun;
-        if (!r || !(r.steps || []).length) {
-          $("tab-verify").textContent = "No verification output yet.";
-          return;
-        }
-        $("tab-verify").textContent = r.steps
-          .map((s) => {
-            return [
-              `=== ${s.task_id}: ${s.title} (${s.provider} | ${s.model} @ ${s.effort}) [${s.status}] ===`,
-              s.output_text
-                ? `Agent Output:
-${s.output_text}`
-                : "",
-              s.verify_output
-                ? `Verification Gate:
-${s.verify_output}`
-                : "",
-            ]
-              .filter(Boolean)
-              .join("\n\n");
-          })
-          .join("\n\n------------------------------------------------------------\n\n");
-      }
+      initMonitor();
+      initStream();
 
       let savedRoles = {},
         launching = false;
@@ -1483,9 +1417,9 @@ ${s.verify_output}`
         el.hidden = $("chkSimulate").checked || !warnings.length;
         el.textContent = warnings.join("\n") + "\nAffected tasks may pause until quota returns.";
       }
-      async function startChecked(body) {
+      async function startChecked(body, endpoint = "/api/runs") {
         if (launching) return;
-        if (!savedConfig || JSON.stringify(savedConfig) !== JSON.stringify(state.config))
+        if (roleConflict || !savedConfig || JSON.stringify(savedConfig) !== JSON.stringify(state.config))
           throw new Error("Save or discard the role changes first.");
         if (!Object.hasOwn(savedConfig.profiles, body.profile))
           throw new Error("Profile no longer exists. Select a new profile and launch a new run.");
@@ -1497,6 +1431,10 @@ ${s.verify_output}`
             const [fresh, config] = await Promise.all([api("/api/quota?force=true"), api("/api/config")]);
             if (!Object.hasOwn(config.config.profiles, body.profile))
               throw new Error("Profile no longer exists.");
+            if (config.revision !== configRevision) {
+              receiveRoleConfig(config);
+              throw new Error("Saved settings changed. Review the updated profile before launching.");
+            }
             savedRoles = selectedRoles(config.config, body.profile);
             renderQuotas(fresh);
             const warnings = quotaIssues();
@@ -1506,7 +1444,7 @@ ${s.verify_output}`
             )
               return;
           }
-          return await api("/api/runs", { method: "POST", body: JSON.stringify(body) });
+          return await api(endpoint, { method: "POST", body: JSON.stringify(body) });
         } finally {
           savedRoles = selectedRoles(savedConfig, selectedProfile);
           showQuotaWarning();
@@ -1580,6 +1518,7 @@ ${s.verify_output}`
         for (const ev of run.timeline || []) {
           const id = ev.kind === "plan_generated" ? run.id + ":plan" : ev.step_id;
           const time = Date.parse(ev.created_at);
+          if (/^(handoff_|plan_revision_|replan_(?!requested|proposed|validation_failed))/.test(ev.kind)) continue;
           if (ev.kind === "step_dispatched") entries.get(id)?.push({ start: time });
           else {
             const targets = id ? [entries.get(id)] : entries.values();
@@ -1589,7 +1528,10 @@ ${s.verify_output}`
                 if (ev.kind === "attempt_interrupted") {
                   spans.pop();
                   interrupted = true;
-                } else last.end = time;
+                } else {
+                  last.end = time;
+                  last.result = ev.verification_status ? "Verification " + human(ev.verification_status) : human(ev.kind);
+                }
               }
             }
           }
@@ -1606,11 +1548,14 @@ ${s.verify_output}`
         const range = Math.max(1, ...all.map((x) => x.end - start));
         $("tab-timeline").innerHTML =
           `<div class="row"><b>Agent execution</b><small>${all.length ? duration(range) + " elapsed" : "Waiting for dispatch"}</small></div>` +
+          (run.timeline || []).filter(e => /^(handoff_|replan_|plan_revision_)/.test(e.kind))
+            .map(e => `<small>${esc(new Date(e.created_at).toLocaleTimeString())} · ${esc(human(e.kind))} ${esc(e.step_id?.split(":").pop())}</small>`).join("") +
           rows
             .map(({ s, spans }) => {
               const total = spans.reduce((v, x) => v + Math.max(0, x.end - x.start), 0);
-              return `<div class="timing"><span>${logo(s.provider)}${esc(s.task_id)} · ${esc(s.role_name || s.role.replaceAll("_", " "))}</span>
- <div class="lane">${spans.map(({ start: t, end }, i) => `<span title="Attempt ${i + 1} · ${new Date(t).toLocaleTimeString()} · ${duration(end - t)}" style="left:${(100 * (t - start)) / range}%;width:${(100 * (end - t)) / range}%"></span>`).join("")}</div>
+              return `<div class="timing"><span>${logo(s.provider)}${esc(s.task_id)} · ${esc(s.role_name || s.role.replaceAll("_", " "))}<br>${resultLabel("Verification", s.verification_status)}
+ ${s.review_verdict ? resultLabel("Review", s.review_verdict) : ""}</span>
+ <div class="lane">${spans.map(({ start: t, end, result }, i) => `<span title="Attempt ${i + 1} · ${esc(result || "In progress")} · ${new Date(t).toLocaleTimeString()} · ${duration(end - t)}" style="left:${(100 * (t - start)) / range}%;width:${(100 * (end - t)) / range}%"></span>`).join("")}</div>
  <b>${spans.length ? duration(total) : "-"}</b></div>`;
             })
             .join("") +
@@ -1694,18 +1639,22 @@ ${s.verify_output}`
         return html;
       }
       let diffRequest = 0;
-      async function loadDiff(runId) {
+      async function loadDiff(runId, scope = $("tab-diff").dataset.scope || "cumulative") {
+        $("tab-diff").dataset.scope = scope;
         const request = ++diffRequest;
-        const data = await api("/api/runs/" + runId + "/diff");
+        const data = await api("/api/runs/" + runId + "/diff?scope=" + scope);
         if (runId !== state.activeRunId || request !== diffRequest) return;
         const box = $("tab-diff");
-        box.innerHTML = `<div class="diffStat">${esc(data.stat || "No changes yet.")}</div>`;
+        const top = box.scrollTop;
+        box.innerHTML = diffControls(state.activeRun, scope) + `<div class="diffStat">${esc(data.stat || "No changes yet.")}</div>`;
         if (!data.diff) return;
         if (data.diff.length > 750000) {
           box.append(document.createTextNode(data.diff));
+          box.scrollTop = top;
           return;
         }
         box.innerHTML += `<div class="split"><b>Before</b><b>After</b>${splitDiff(data.diff)}</div>`;
+        box.scrollTop = top;
       }
       function renderYaml() {
         $("tab-yaml").textContent = state.yaml || "";
@@ -1719,8 +1668,11 @@ ${s.verify_output}`
         ["stream", "timeline", "usage", "diff", "verify", "yaml"].forEach((t) => {
           $("tab-" + t).style.display = t === tab ? "block" : "none";
         });
+        $("logFilters").hidden = $("streamTools").hidden = tab !== "stream" || !state.activeRunId;
         if (tab === "stream") renderStream();
         if (tab === "timeline") renderTimeline();
+        if (tab === "verify") renderVerifyTab();
+        if (tab === "verify" && state.activeRun?.status === "SUCCEEDED") selectRun(state.activeRunId).catch(showError);
         if (tab === "diff" && state.activeRunId) loadDiff(state.activeRunId).catch(showError);
       }
 
@@ -1728,6 +1680,8 @@ ${s.verify_output}`
         alert(error.message || String(error));
       }
       const actions = {
+        copyLog,
+        copyVerification,
         refreshQuotas,
         recheckHealth,
         saveRoleConfig,
@@ -1740,9 +1694,7 @@ ${s.verify_output}`
         cancelRun,
       };
       document.addEventListener("change", ({ target }) => {
-        const { role, field, task } = target.dataset;
-        if (role && !["name", "description", "instructions"].includes(field))
-          onRoleChange(role, field, target.value);
+        const { task } = target.dataset;
         if (task) state.approvalOverrides[task] = target.value;
       });
       document.addEventListener("click", async ({ target }) => {
@@ -1762,9 +1714,14 @@ ${s.verify_output}`
           pool = target.value;
           renderProviders();
         }
+        if (target.id === "scenario") {
+          $("pauseOption").hidden = target.value !== "standard";
+          $("chkSimPause").checked = false;
+        }
         if (target.id === "chkSimulate") {
           showQuotaWarning();
-          $("pauseOption").hidden = !target.checked;
+          $("scenarioOption").hidden = !target.checked;
+          $("pauseOption").hidden = !target.checked || $("scenario").value !== "standard";
           if (!target.checked) $("chkSimPause").checked = false;
         }
       });

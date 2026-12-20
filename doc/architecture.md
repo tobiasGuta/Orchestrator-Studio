@@ -30,7 +30,7 @@ flowchart TD
 4. The read-only planner receives the goal, role instructions, enabled worker roster and a temporary copy of [plan.schema.json](../plan.schema.json) with allowed role IDs. [runners.py](../backend/runners.py) adds a project-specific verification option when a trusted mapping exists. The planner can select the alias but cannot supply arguments. JSON Schema validation and a topological sort reject invalid assignments and dependency graphs. Studio saves the plan and pending tasks together.
 5. The approval transaction saves effort overrides and a per-step command map in the `plan_approved` event. The engine checks the recorded command before live dispatch and again before running it. The run advances automatically only when no approval is needed.
 6. The scheduler selects tasks whose dependencies have all succeeded. It can dispatch one ready read-only task per provider concurrently when neither runs a host command. Writes and host checks execute exclusively within the run. A per-run lock serializes Git checkpoints.
-7. Each step checks quota, restores its explicit session if available, adds bounded excerpts from successful read-only dependencies, dispatches the pinned worker and records usage. Successful work passes through the verification gate. Failures can trigger a bounded repair, overload delay, quota pause or terminal error. The engine broadcasts state and records events.
+7. Each step checks quota, restores its explicit session if available, adds bounded structured reports from successful direct dependencies, dispatches the pinned worker and records usage. Successful work passes through the verification gate. Failures can trigger a bounded repair, overload delay, quota pause or terminal error. The engine broadcasts state and records events.
 8. After a successful task or quota pause, a dirty worktree is staged with `git add -A` and committed with a local Orchestrator WIP identity and `--no-verify`. A clean tree reuses HEAD. Keep secrets and generated files out of the worktree. The recorded `wip_commit_sha` can identify either a partial or a completed checkpoint.
 9. The operator inspects results and requests a merge separately. See [merge behavior](runs.md#decide-whether-to-merge) and [additional acceptance rules](preview.md).
 
@@ -44,6 +44,14 @@ Run status summarizes the graph. The database validates transitions for each liv
 | Worker step | `AWAITING_APPROVAL → QUEUED → PREFLIGHT → RUNNING → VERIFICATION_GATE → SUCCEEDED` | Steps can start queued. `OVERLOAD_BACKOFF`, `PAUSED_QUOTA` and `CRASH_RECOVERY` can return to preflight. Repairs re-enter preflight. `FAILED` is terminal. |
 
 Planning can pause before any worker tasks exist. The scheduler holds pending work on a paused provider in that run. Once nothing else is ready, a remaining pause takes precedence over a failure in the aggregate status. A failed dependency does not authorize downstream tasks.
+
+## Knowledge and revisions
+
+[knowledge.py](../backend/knowledge.py) validates worker reports, labels fallback text and budgets the serialized evidence. The successful transition and report write share a transaction. [revisions.py](../backend/revisions.py) validates remaining work against the existing DAG schema, launch roles, completed work and required checks. It binds approval to the exact plan and execution snapshot.
+
+[adaptive.py](../backend/adaptive.py) handles the run-wide pause, planner authorization, history and activation. The scheduler waits for current readers, checks Git and stops before invoking a planner. A context-local guard checks the barrier before a process starts and before a resident CLI receives another turn. Planning uses the existing worker path. No SQLite write transaction spans a CLI turn or Git operation.
+
+A per-run decision lock serializes conflicting actions. A revision activates in the same transaction that retires incomplete work and writes new command approvals. Preserved steps keep their IDs and reports. The [state diagram and recovery rules](adaptive.md#when-the-plan-stops-making-sense) apply even when initial approval was optional.
 
 ## Provider adapters
 
@@ -82,6 +90,7 @@ The subprocess environment removes `GEMINI_API_KEY`, `OPENAI_API_KEY`, `CODEX_AP
 | --- | --- |
 | `runs`, `run_profiles` | Goal, status, repository paths, Git references, approval preference and profile snapshot |
 | `steps`, `worker_sessions` | Task graph, settings, retry counters, outputs, usage, external session ID and process information |
+| `plan_revisions` | Versioned proposals, parent references, approval bindings, decisions and timestamps. `runs.adaptive_json` stores the active version and pause state. `steps` stores handoffs and source references. |
 | `events`, `quota_snapshots` | Event history, command approval records and sampled quota buckets |
 | `data/worker_logs/`, `data/agy-models.json` | Antigravity logs and locally discovered model options |
 | Git and CLI data directories | Actual work, checkpoints and provider-managed session history |
@@ -95,5 +104,7 @@ From the Studio root in the [virtual environment](setup.md), run
 ```bash
 pytest -q
 ```
+
+To include browser tests, set `STUDIO_TEST_CHROME` to a local Chrome or Chromium executable. The [acceptance report](V1-ACCEPTANCE-REPORT.md) lists the exact test commands, fixture coverage and measurements.
 
 [Core tests](../tests/test_core.py) cover configuration, provider parsing, SQLite, Git and HTTP behavior. [Safety tests](../tests/test_safety.py) exercise plan validation, subprocess handling, model pinning, approval, quota scheduling, concurrency and recovery. Tests use temporary workspaces and simulated provider responses. They cannot confirm live CLI compatibility or available subscription quota. Use [preflight](setup.md#check-readiness) for local readiness and [dry runs](runs.md#practice-without-a-live-worker) to inspect the UI.

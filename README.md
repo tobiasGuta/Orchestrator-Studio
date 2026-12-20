@@ -22,9 +22,17 @@ python -m uvicorn backend.main:app --host 127.0.0.1 --port 8765 --no-proxy-heade
 
 Dry runs store history and simulate agent work, usage and changes. They don't start coding turns, run host tests or modify the target repository. Studio can still check installed CLIs and refresh quota information.
 
+## Pass findings between tasks and revise a plan
+
+Choose **Two explorers → writer** in **Dry-run scenario** to see how a writer receives reports from both direct dependencies. Open **Handoff** on a completed task to inspect its findings, constraints and decisions.
+
+Try **Architecture discovery** to see Studio pause before a blocked task starts. **Generate revised plan** authorizes one read-only planner pass. Check the comparison and choose **Approve revised plan** or **Reject and stay paused**. Live planning consumes subscription capacity. Revised work always needs explicit approval, even when initial approval was disabled.
+
+See the [workflow, limits and recovery guide](doc/adaptive.md) and [V1 acceptance report](doc/V1-ACCEPTANCE-REPORT.md).
+
 ## Before a live run
 
-Follow the [setup and subscription checks](doc/setup.md) first. In the baseline configuration, **Default** is read-only and **Coding** pairs an Antigravity planner with a Codex writer and a read-only Codex reviewer. Check **Team overview** for the actual permissions in your saved profiles. Use an absolute path to a trusted Git checkout with at least one commit. Live planning uses quota before you approve the plan.
+Follow the [setup and subscription checks](doc/setup.md) first. Default profiles vary by installation. Check **Team overview** for the actual permissions in your saved profiles. Use an absolute path to a trusted Git checkout with at least one commit. Live planning uses quota before you approve the plan.
 
 **Keep Studio on `127.0.0.1`.** Approved verification commands run repository code on your machine, outside the agent sandbox. Check the command output, reviewer findings and actual Git diff before merging. Studio checks the original branch before merging. Choose **Merge Branch** to retain checkpoints or **Squash Merge** to make one local commit. See [file warnings and merge checks](doc/runs.md#decide-whether-to-merge).
 

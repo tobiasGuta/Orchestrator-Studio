@@ -266,7 +266,7 @@ def isolated_client(tmp_path, monkeypatch):
     spec.loader.exec_module(module)
     module.app.state.test_db = module.db
     module.app.state.test_module = module
-    yield TestClient(module.app)
+    yield TestClient(module.app, client=("127.0.0.1", 50000))
     module.db.close()
 
 
@@ -310,7 +310,7 @@ def test_fastapi_loopback_security_and_config_endpoint(isolated_client):
     config = r_ok.json()["config"]
     config["policy"]["require_plan_approval"] = False
     assert client.put("/api/config", headers={"host": host, "origin": "null"}, json=config).status_code == 403
-    assert client.put("/api/config", headers={"host": host}, json=config).status_code == 200
+    assert client.put("/api/config", headers={"host": host, "If-Match": r_ok.json()["revision"]}, json=config).status_code == 200
     config["providers"]["openai"]["binary"] = "other"
     assert client.put("/api/config", headers={"host": host}, json=config).status_code == 403
     assert client.get("/api/config", headers={"host": host.upper()}).status_code == 200
@@ -395,7 +395,10 @@ def test_config_save_responses_match_each_request(isolated_client, monkeypatch):
     monkeypatch.setattr(module.ws_hub, "broadcast", delayed_broadcast)
 
     async def run():
-        return await asyncio.gather(module.update_config(first), module.update_config(second))
+        revision = (await module.get_config())["revision"]
+        one = await module.update_config(first, revision)
+        two = await module.update_config(second, one["revision"])
+        return one, two
 
     replies = asyncio.run(run())
     assert broadcasts == [first.model_dump(mode="json"), second.model_dump(mode="json")]
@@ -412,6 +415,207 @@ def test_dashboard_revalidates_styles(isolated_client):
     cached = isolated_client.get("/assets/team.css", headers={"If-None-Match": css.headers["etag"]})
     assert cached.status_code == 304
     assert cached.headers["cache-control"] == "no-cache"
+
+
+def test_remote_access(isolated_client):
+    from starlette.websockets import WebSocketDisconnect
+
+    app = isolated_client.app
+    app.state.test_module.cfg.server.host = "0.0.0.0"
+    app.state.remote_password = "test-password"
+    remote = TestClient(app, base_url="http://192.0.2.1:8765", client=("192.0.2.2", 50000))
+    assert remote.get("/api/config").status_code == 401
+    assert remote.get("/api/config", auth=("studio", "wrong")).status_code == 401
+    assert remote.get("/api/config", auth=("studio", "test-password")).status_code == 200
+    headers = {"origin": "http://192.0.2.1:8765"}
+    with pytest.raises(WebSocketDisconnect), remote.websocket_connect("ws://192.0.2.1:8765/ws", headers=headers):
+        pass
+
+
+@pytest.mark.parametrize("case", ["dry", "unchanged", "review", "verification", "conditional", "manual"])
+def test_merge_endpoint_enforces_snapshot_gates(isolated_client, tmp_path, monkeypatch, case):
+    from unittest.mock import AsyncMock
+
+    module = isolated_client.app.state.test_module
+    db = module.db
+    isolated_client.headers["host"] = "localhost:8765"
+    profile = module.cfg.snapshot()
+    profile["verification_mode"] = "none"
+    profile["require_review"] = case == "review"
+    profile["require_verification"] = case == "verification"
+    db.create_run("sample", str(tmp_path), "goal", case == "dry", False, profile)
+    db.create_step(
+        {
+            "id": "sample:t1",
+            "task_id": "t1",
+            "run_id": "sample",
+            "role": "worker",
+            "title": "work",
+            "goal": "goal",
+            "model": "gpt-6.3-astra",
+            "provider": "openai",
+            "effort": "high",
+            "base_effort": "high",
+            "sandbox": "read-only" if case == "conditional" else "workspace-write",
+            "reviewer": case == "conditional",
+            "status": "SUCCEEDED",
+        }
+    )
+    if case == "conditional":
+        db.update_step_fields(
+            "sample:t1", review_verdict="ACCEPT_FOR_CONFINED_VERIFICATION", checkpoint_sha="end"
+        )
+    db.update_run(
+        "sample",
+        status="SUCCEEDED",
+        source_changes=True,
+        worktree_path=str(tmp_path),
+        base_sha="start",
+        branch_name="orch/sample",
+        base_branch="main",
+        wip_commit_sha="end",
+    )
+    compare = AsyncMock(return_value=case != "unchanged")
+    merge = AsyncMock(return_value=(True, "done"))
+    from backend import followup
+
+    identity = {"baseline": "start", "checkpoint": "end"}
+    monkeypatch.setattr(followup, "checkpoint_identity", AsyncMock(return_value=identity))
+    monkeypatch.setattr(followup, "source_changes", compare)
+    monkeypatch.setattr(module, "merge_worktree_to_main", merge)
+    response = isolated_client.post("/api/runs/sample/merge")
+    if case == "manual":
+        assert response.status_code == 200
+        merge.assert_awaited_once_with(
+            str(tmp_path),
+            "orch/sample",
+            str(tmp_path),
+            "end",
+            identity=identity,
+            base_branch="main",
+            squash=False,
+        )
+    else:
+        assert response.status_code == 409
+        merge.assert_not_called()
+        assert db.list_events("sample") == []
+    if case == "dry":
+        compare.assert_not_called()
+
+
+def test_full_stream_includes_events_outside_monitor_window(isolated_client):
+    client = isolated_client
+    client.headers["host"] = "localhost:8765"
+    db = client.app.state.test_db
+    db.create_run("log", ".", "sample", True, False)
+    db.create_run("other", ".", "separate", True, False)
+    with db.tx():
+        for index in range(305):
+            db.record_event("log", "step_update", {"text_delta": str(index)}, "log:t1")
+        db.record_event("other", "step_update", {"text_delta": "unrelated"})
+    assert len(client.get("/api/runs/log").json()["events"]) == 300
+    events = client.get("/api/runs/log/events").json()["events"]
+    assert [event["payload"]["text_delta"] for event in events] == [str(i) for i in range(305)]
+    assert client.get("/api/runs/missing/events").status_code == 404
+
+
+def test_external_api_rechecks_at_merge(isolated_client, tmp_path, monkeypatch):
+    from backend import worktree
+
+    client = isolated_client
+    module = client.app.state.test_module
+    db = module.db
+    client.headers["host"] = "localhost:8765"
+    repo = tmp_path / "original"
+    repo.mkdir()
+    for args in (
+        ["init", "-b", "main"],
+        ["config", "user.name", "Test"],
+        ["config", "user.email", "test@example.org"],
+        ["commit", "--allow-empty", "-m", "A"],
+    ):
+        subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+    info = asyncio.run(create_peer_worktree(str(repo), "audit"))
+    path = pathlib.Path(info.worktree_path)
+    (path / "code").write_text("B")
+    checkpoint = asyncio.run(checkpoint_wip(str(path), "implementation"))
+    db.create_run("audit", str(repo), "goal", False, False)
+    db.create_step(
+        {
+            "id": "audit:t1",
+            "run_id": "audit",
+            "task_id": "t1",
+            "title": "implement",
+            "role": "writer",
+            "provider": "openai",
+            "model": "gpt-6.3-astra",
+            "base_effort": "high",
+            "effort": "high",
+            "sandbox": "workspace-write",
+            "status": "SUCCEEDED",
+            "goal": "implement",
+        }
+    )
+    db.update_run(
+        "audit",
+        status="SUCCEEDED",
+        worktree_path=str(path),
+        branch_name=info.branch_name,
+        base_branch=info.base_branch,
+        base_sha=info.base_sha,
+        wip_commit_sha=checkpoint,
+    )
+    base = "/api/runs/audit"
+    bound = {"checkpoint": checkpoint, "revision": 0}
+    policy = {
+        **bound,
+        "verification_mode": "external",
+        "external_assurance": "operator",
+        "external_scopes": ["lab"],
+        "require_review": False,
+        "reason": "lab only",
+    }
+    assert client.post(base + "/requirements", json=policy).status_code == 200
+    assert client.post(base + "/merge").status_code == 409
+    evidence = {
+        **bound,
+        "revision": 1,
+        "scope": "lab",
+        "outcome": "PASSED",
+        "procedure": "manual",
+        "version": "1",
+        "summary": "observed",
+        "environment": "lab",
+        "limitations": "local",
+        "verifier": "operator",
+        "references": ["opaque"],
+    }
+    assert client.post(base + "/evidence", json={**evidence, "tree": "spoof"}).status_code == 422
+    assert (
+        client.post(
+            base + "/evidence", headers={"origin": "https://invalid.invalid"}, json=evidence
+        ).status_code
+        == 403
+    )
+    assert client.post(base + "/evidence", json=evidence).json()["run"]["summary"]["merge_allowed"]
+    assert client.post(base + "/evidence", json=evidence).status_code == 409
+    assert client.post(base + "/merge", json=bound).status_code == 409
+    assert client.delete(base).status_code == 409
+
+    async def drift(*args, **kwargs):
+        (path / "unexpected").write_text("drift before merge")
+        return await worktree.merge_worktree_to_main(*args, **kwargs)
+
+    monkeypatch.setattr(module, "merge_worktree_to_main", drift)
+    bound["revision"] = 2
+    assert client.post(base + "/merge", json=bound).status_code == 409
+    assert not (repo / "code").exists()
+    assert client.get(base).json()["run"]["summary"]["external_status"] == "STALE"
+    (path / "unexpected").unlink()
+    monkeypatch.setattr(module, "merge_worktree_to_main", worktree.merge_worktree_to_main)
+    assert client.post(base + "/merge", json=bound).status_code == 200
+    assert (repo / "code").read_text() == "B"
+    assert client.post(base + "/merge", json=bound).status_code == 409
 
 
 def test_merge_api_pins_branch_and_squashes(isolated_client, tmp_path):

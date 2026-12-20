@@ -42,13 +42,15 @@ Paths below include `/api`. Replace `{id}` with the run ID.
 | `GET /api/runs` | `runs` contains up to 30 newest summaries in creation order, newest first. |
 | `POST /api/runs` | Create a run and return `{"run": ...}`. See launch fields below. |
 | `GET /api/runs/{id}` | `run` with steps, sessions and timeline, plus the latest 300 `events` in ascending order. |
+| `GET /api/runs/{id}/adaptive` | Inspect handoffs, supplied sources, planner authorization and [revision history](#plan-revisions). |
+| `POST /api/runs/{id}/adaptive` | Generate, approve or reject one proposal. Returns `{"run": ...}`. |
 | `PATCH /api/runs/{id}` | Send `{"name":"Parser review"}`. Returns the updated run. |
 | `DELETE /api/runs/{id}` | Delete terminal history. Returns `{"ok":true}`. Git artifacts remain. |
 | `POST /api/runs/{id}/approve` | Approve pending tasks and exact commands. Returns the run. |
 | `POST /api/runs/{id}/resume` | No body. Recheck paused steps or resume recovered work. Inspect the returned status, which may still be paused. |
 | `POST /api/runs/{id}/cancel` | No body. Stops active work. Cancellation appears as `FAILED` with a cancellation event. |
 | `GET /api/runs/{id}/diff` | `stat` and `diff` strings relative to the original baseline. Live diffs with a worktree include historical `warnings` and their messages in `stat`. Simulations return sample data. |
-| `POST /api/runs/{id}/merge` | Merge into the recorded `run.base_branch` after human review. Append `?squash=true` for one commit. A dirty or mismatched destination returns 409. The baseline accepts a bodyless request on success and simulates merges for dry runs. [Preview builds](preview.md#api-extensions) reject dry merges and can require a checkpoint and revision. |
+| `POST /api/runs/{id}/merge` | Merge into the recorded `run.base_branch` after human review. Append `?squash=true` for one commit. A dirty or mismatched destination returns 409. Dry merges are rejected. Supply the checkpoint and acceptance revision for evidence or corrective runs as described in [acceptance requests](preview.md#api-extensions). |
 
 ## Launch fields
 
@@ -59,6 +61,7 @@ Paths below include `/api`. Replace `{id}` with the run ID.
 | `profile` | Saved profile ID. Omit or use null for `default_profile`. |
 | `simulate` | Defaults to false. Explicitly use true for practice. |
 | `require_approval` | Omit or use null for the policy default. Live commands can force approval. |
+| `scenario` | Defaults to `standard`. The other [scenarios](adaptive.md#try-it-without-live-workers) require `simulate: true` and accept `knowledge`, `replan`, `planner_quota` or `budget`. |
 | `simulate_quota_pause` | Defaults to false. Set true with `simulate: true` and `require_approval: false` for a pause exercise. |
 
 ## Approve a plan
@@ -76,6 +79,20 @@ For the [example plan](runs.md#read-the-plan), an operator raising the writer to
 
 Use either `task_id` or the full step `id` per override. Supplying both for the same task is invalid. An empty object preserves all efforts. Unsupported efforts, unknown tasks or a mismatched command list fail approval. There is no separate retry endpoint. The dashboard creates a new run.
 
+## Plan revisions
+
+Fetch `GET /api/runs/{id}/adaptive` before presenting an action. It returns `status`, `state`, `authorization`, `revisions`, `history`, `handoffs` and `supplied`. State includes `active`, `pass`, `limit`, requests and the checkpoint when available. The history lists retired assignments and planner attempts. The ordered revisions carry the proposed payload, binding, decision, evidence and timestamps. Use `state.active` to identify the executing version. The acceptance ledger's `run.revision` is separate.
+
+POST one JSON body to the same path **after the corresponding operator decision**. This table uses `d` for the GET result and `p` for the pending revision. Send actual returned values. The binding is a 64-character lowercase hex string.
+
+| `action` | `version` | `binding` | `approved_commands` |
+| --- | --- | --- | --- |
+| `generate` | `d.state.pass + 1` | `d.authorization` | Omit or send `[]`. Authorizes a read-only pass. |
+| `approve` | `p.version` | `p.binding` | All non-null `verify_cmd` strings from `p.payload.tasks` in order, including duplicates and full trusted runner labels. |
+| `reject` | `p.version` | `p.binding` | Omit or send `[]`. Leaves the run paused. |
+
+The first generation request sends `version: 1` and proposes v2. Rejected or failed passes consume a number. Use the returned proposal version for execution decisions. The original `/approve` endpoint cannot activate replacements. Repeating an identical active approval does not redispatch. Conflicts, changed snapshots, superseded proposals and exhausted budgets return 409. Reload before deciding again. Unknown runs return 404 and invalid bodies return 422. Use the existing `/resume` and `/cancel` routes for [recovery](adaptive.md#recovery-and-troubleshooting).
+
 ## WebSocket
 
 Connect to `ws://127.0.0.1:8765/ws` from Studio with Origin `http://127.0.0.1:8765`. The server sends JSON messages to connected clients. Filter by run ID. A text `ping` receives a plain text `pong`.
@@ -83,13 +100,15 @@ Connect to `ws://127.0.0.1:8765/ws` from Studio with Origin `http://127.0.0.1:87
 | Message `type` | Data |
 | --- | --- |
 | `hello` | `runs` with up to 15 recent summaries |
-| `run_state` | Updated `run` object |
+| `run_state` | Updated run with compact adaptive state and `has_handoff` markers. Fetch selected-run details for report contents. |
 | `event` | `event` with `id`, `run_id`, nullable `step_id`, `kind`, `payload` and UTC `created_at` |
 | `quota_update` | `quotas` with report success, error and bucket data |
 | `config_updated` | Saved `config` and `yaml` |
 | `run_deleted` | `run_id` to remove from local history |
 
 Typical event kinds include `worktree_ready`, `plan_generated`, `plan_approved`, `step_dispatched`, `worker_init`, `verification_result`, `file_warning`, `paused_quota`, `run_resumed` and `run_error`. After reconnecting, fetch run details and deduplicate by event ID. The socket does not replay all events. A timeline can include older attempt boundaries beyond the event window.
+
+Knowledge events include `handoff_created`, `handoff_diagnostic`, `handoff_omitted` and `handoff_injected`. Look for `replan_requested`, `replan_checkpointed`, `replan_paused`, `replan_started`, `replan_proposed`, `replan_approved`, `plan_revision_activated`, `replan_rejected`, `replan_checkpoint_failed`, `replan_validation_failed`, `replan_retry_limit` and `replan_limit_reached`. Use the saved run status and `/adaptive` after a disconnect. The stream alone cannot reconstruct authorization.
 
 ## Handling errors
 

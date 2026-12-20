@@ -103,6 +103,7 @@ The Python example selects the existing environment's interpreter without activa
 | `allow_model_fallback`, `allow_effort_downgrade` | false | Both must stay false. Validation rejects true. |
 | `on_quota_exhausted` | `wait_and_resume` | Use `checkpoint_and_pause` for manual resume. |
 | `quota_resume_buffer_sec` | 90 | Wait 15–600 extra seconds after the estimated reset. |
+| `max_replans` | 2 | 0–5 operator-authorized revision passes per run, captured at launch. Zero stops at the first discovery. Failed and rejected passes count. See [revision limits](adaptive.md#revision-rules-and-limits). |
 | `max_retries_per_task` | 2 | 0–5 repair attempts beyond the initial attempt. |
 | `max_consecutive_same_error` | 2 | Stop after 1–5 identical consecutive verification failures. |
 | `max_overload_retries` | 3 | Separate retry budget of 0–6 for transient capacity errors. |
@@ -112,4 +113,4 @@ For example, with `effort: medium` and `escalate_to: [high, xhigh]`, two differe
 
 ## Server
 
-Use `server.host: 127.0.0.1` and port `8765`. The baseline launcher supplies its own Uvicorn host and port. If changing the port, align the Uvicorn command, `server.port`, `allowed_hosts` (host and port) and `allowed_origins` (HTTP scheme, host and port). Keep the lists restricted to local addresses. Restart after manual YAML edits. The API accepts changes to roles, profiles, default profile and policy. Server, provider and version changes require a file edit and restart.
+Use `server.host: 127.0.0.1` and port `8765`. The bundled launcher binds to loopback and uses `server.port`. A legacy all-interfaces value in YAML cannot broaden that binding. If changing the port, align the Uvicorn command, `server.port`, `allowed_hosts` (host and port) and `allowed_origins` (HTTP scheme, host and port). Keep the lists restricted to local addresses. Restart after manual YAML edits. The API accepts changes to roles, profiles, default profile and policy. Server, provider and version changes require a file edit and restart.

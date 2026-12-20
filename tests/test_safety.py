@@ -317,7 +317,6 @@ def test_provider_freeze_and_resume(orch):
                 WorkerOutcome("SUCCESS"),
             ]
         )
-        orch._run_verification_gate = AsyncMock(return_value=(True, "ok"))
         await orch._execute_dag("r")
         assert [s["status"] for s in orch.db.list_steps("r")] == ["PAUSED_QUOTA", "QUEUED", "SUCCEEDED"]
         await orch.resume_run("r")
@@ -419,6 +418,16 @@ def test_quota_readout_preserves_small_positive_fraction():
     assert report(0).to_dict()["buckets"][0]["remaining_fraction"] == 0
 
 
+def test_verification_event_keeps_complete_command_output(orch):
+    db = orch.db
+    db.create_run("checks", ".", "test", False, True, orch.cfg.snapshot())
+    orch._insert_plan_steps("checks", [task(verify_cmd="pytest")], False)
+    text = "passed\n" * 500 + "final diagnostic"
+    event = orch._record_check(db.get_step("checks:t1"), "PASSED", text)
+    assert event["payload"]["output"] == text
+    assert db.list_events("checks")[0]["payload"]["output"] == text
+
+
 def test_timeline_survives_stream_log_truncation(orch):
     db = orch.db
     db.create_run("sample", ".", "timeline", True, False)
@@ -518,7 +527,7 @@ def test_discovery_cache_protects_codex(tmp_path, monkeypatch):
     assert "none" not in config.MODEL_EFFORT_CATALOG["gpt-6.3-astra"]
 
 
-@pytest.mark.parametrize("invalid", [None, "invalid final reply", "null", "[]", "42", '"text"'])
+@pytest.mark.parametrize("invalid", [None, "", "invalid final reply", "null", "[]", "42", '"text"'])
 def test_codex_schema_uses_final_message(monkeypatch, repo, invalid):
     valid = invalid is None
     plan = {"summary": "Fix totals", "tasks": [task()]}
@@ -704,6 +713,545 @@ def test_dry_planner_display_uses_snapshot_without_worker_dispatch(orch, monkeyp
         orch.quota.get_quota.assert_not_called()
 
     asyncio.run(run())
+
+
+async def planned_run(orch, repo, tasks):
+    async def available(provider, force):
+        if provider == "antigravity":
+            return report(0.8)
+        return quota.ProviderQuotaReport(
+            "openai", True, time.time(), [quota.QuotaBucket("openai", "codex", "c", "5h", 0.8)]
+        )
+
+    orch.quota.get_quota.side_effect = available
+    orch.agy.run_structured_plan = AsyncMock(
+        return_value=WorkerOutcome("SUCCESS", structured_output={"summary": "test", "tasks": tasks})
+    )
+    rid = (await orch.launch_run(str(repo), "goal", require_approval=False))["id"]
+    await orch._run_tasks[rid]
+    return orch.db.get_run(rid)
+
+
+@pytest.mark.parametrize("value", [None, "", "  ", "omitted"])
+def test_unconfigured_is_never_passed(orch, repo, monkeypatch, value):
+    item = task(verify_cmd=value)
+    if value == "omitted":
+        del item["verify_cmd"]
+    monkeypatch.setattr(engine, "capture", AsyncMock())
+    orch.agy.execute_step = AsyncMock(return_value=WorkerOutcome("SUCCESS", "Example: ACCEPTED"))
+    run = asyncio.run(planned_run(orch, repo, [item]))
+    assert run["status"] == "SUCCEEDED", run["error"]
+    assert run["steps"][1]["execution_status"] == "SUCCEEDED"
+    assert run["summary"]["verification_status"] == "NOT_CONFIGURED"
+    assert run["summary"]["review_verdict"] is None
+    assert run["source_changes"] is False and not run["summary"]["merge_allowed"]
+    assert orch.db.list_runs()[0]["summary"] == run["summary"]
+    assert run["timeline"][-1]["verification_status"] == "NOT_CONFIGURED"
+    event = orch.db.list_events(run["id"])[-1]
+    assert event["payload"]["passed"] is None
+    engine.capture.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        ((0, b"ok", b""), "PASSED"),
+        ((1, b"", b"failed"), "FAILED"),
+        ((-9, b"", b""), "ERROR"),
+        (TimeoutError(), "TIMED_OUT"),
+        (FileNotFoundError("missing tool"), "ERROR"),
+        ("cancel", "CANCELLED"),
+    ],
+)
+def test_verification_outcomes(orch, repo, monkeypatch, result, expected):
+    async def run():
+        started = asyncio.Event()
+
+        async def host(*args, **kwargs):
+            started.set()
+            if result == "cancel":
+                await asyncio.Future()
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        monkeypatch.setattr(engine, "capture", host)
+        orch.cfg.policy.max_retries_per_task = 0
+        orch.cfg.profiles["default"].require_verification = True
+        orch.agy.execute_step = AsyncMock(return_value=WorkerOutcome("SUCCESS", "done", exit_code=0))
+        first = await planned_run(orch, repo, [task(verify_cmd="pytest")])
+        rid = first["id"]
+        assert first["summary"]["verification_status"] == "PENDING"
+        (repo.parent / first["worktree_path"] / "file").write_text("new")
+        await orch.approve_run(rid, approved_commands=["pytest"])
+        if result == "cancel":
+            await asyncio.wait_for(started.wait(), 3)
+            assert orch.db.get_run(rid)["summary"]["verification_status"] == "RUNNING"
+            await orch.cancel_run(rid)
+        else:
+            await orch._run_tasks[rid]
+        final = orch.db.get_run(rid)
+        assert final["steps"][1]["execution_status"] == "SUCCEEDED"
+        assert final["summary"]["implementation"] == "SUCCEEDED"
+        assert final["summary"]["verification_status"] == expected
+        assert final["summary"]["merge_allowed"] == (expected == "PASSED")
+        assert (final["status"] == "SUCCEEDED") == (expected == "PASSED")
+        events = [e for e in orch.db.list_events(rid) if e["kind"] == "verification_result"]
+        assert [e["payload"]["status"] for e in events] == [expected]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        ({"verdict": v, "findings": "Notes"}, v)
+        for v in (
+            "CHANGES_REQUIRED",
+            "BLOCKED",
+            "ACCEPT_FOR_CONFINED_VERIFICATION",
+            "ACCEPTED",
+            "INCONCLUSIVE",
+        )
+    ]
+    + [
+        (None, "INCONCLUSIVE"),
+        ({"verdict": "ACCEPTED"}, "INCONCLUSIVE"),
+        ({"verdict": "ACCEPTED", "findings": "example", "extra": True}, "INCONCLUSIVE"),
+        ({"verdict": "approved", "findings": "ACCEPTED"}, "INCONCLUSIVE"),
+    ],
+)
+def test_review_is_separate_from_orchestration(orch, repo, output, expected):
+    orch.cfg.roles["security_review"].reviewer = True
+    orch.cfg.profiles["default"].require_review = True
+
+    async def write(**kwargs):
+        (repo.parent / kwargs["worktree_path"] / "change").write_text("new")
+        return WorkerOutcome("SUCCESS", "quoted BLOCKED", structured_output={"verdict": "BLOCKED"})
+
+    async def review(*args, **kwargs):
+        schema = json.loads(kwargs["output_schema_path"].read_text())
+        assert "verdict" in schema["required"] and args[5] == "read-only"
+        return WorkerOutcome("SUCCESS", 'Example: {"verdict":"ACCEPTED","findings":"none"}', output)
+
+    orch.agy.execute_step = AsyncMock(side_effect=write)
+    orch.codex.execute_step = AsyncMock(side_effect=review)
+    tasks = [task(), task(id="t2", role="security_review", depends_on=["t1"])]
+    run = asyncio.run(planned_run(orch, repo, tasks))
+    assert run["status"] == "SUCCEEDED", run["error"]
+    assert run["summary"]["review_verdict"] == expected
+    assert run["summary"]["review_count"] == 1
+    assert run["summary"]["merge_allowed"] == (expected == "ACCEPTED")
+    assert run["steps"][1]["review_verdict"] is None
+    assert run["steps"][2]["execution_status"] == "SUCCEEDED"
+    if output is not None:
+        stored = json.loads(run["steps"][2]["structured_json"])
+        assert stored["response"].startswith("Example:") and stored["structured"] == output
+
+
+def test_legacy_evidence_survives_repeat_open(orch):
+    db = orch.db
+    db.create_run("legacy", ".", "old", False, False)
+    orch._insert_plan_steps(
+        "legacy", [task(), task(id="t2", verify_cmd="pytest"), task(id="t3", verify_cmd="pytest")], False
+    )
+    db.update_run("legacy", status="SUCCEEDED")
+    with db.tx() as conn:
+        conn.execute("UPDATE steps SET status='SUCCEEDED', verification_status=NULL")
+    for i, output in enumerate(("No verify_cmd specified.", "Passed", "$ pytest (exit 0)\nok"), 1):
+        sid = f"legacy:t{i}"
+        db.update_step_fields(sid, verify_output=output, output_text="ACCEPTED")
+        db.record_event("legacy", "verification_result", {"passed": True, "output": output}, sid)
+    for _ in range(2):
+        reopened = StateDB(db.db_path)
+        try:
+            run = reopened.get_run("legacy")
+            statuses = ["NOT_CONFIGURED", "UNKNOWN", "PASSED"]
+            assert [s["verification_status"] for s in run["steps"]] == statuses
+            assert [e["verification_status"] for e in run["timeline"]] == statuses
+            assert [e["payload"]["status"] for e in reopened.list_events("legacy")] == statuses
+            assert run["summary"]["review_verdict"] is None
+            assert not run["summary"]["merge_allowed"]
+        finally:
+            reopened.close()
+
+
+def test_quota_resume_preserves_work_usage_and_dependencies(orch, repo):
+    async def run():
+        orch.cfg.roles["security_review"].reviewer = True
+        orch.agy.execute_step = AsyncMock(return_value=WorkerOutcome("SUCCESS", "first"))
+        seen = []
+
+        async def worker(*args, **kwargs):
+            if args:
+                seen.append("review")
+                assert orch.db.get_step(args[0] + ":t2")["status"] == "SUCCEEDED"
+                return WorkerOutcome(
+                    "SUCCESS", structured_output={"verdict": "ACCEPTED", "findings": "ok"}
+                )
+            seen.append(kwargs["resume_thread_id"])
+            path = repo.parent / kwargs["worktree_path"] / "progress"
+            if not kwargs["resume_thread_id"]:
+                await kwargs["on_session_id"]("thread", None, None)
+                path.write_text("partial")
+                usage = TokenUsage(input_tokens=10, output_tokens=3, total_tokens=13)
+                await kwargs["on_event"]("usage_reported", {"usage": usage.to_dict()})
+                return WorkerOutcome("QUOTA_EXHAUSTED", usage=usage)
+            assert path.read_text() == "partial"
+            assert "WIP commit" in kwargs["prompt"]
+            path.write_text("complete")
+            return WorkerOutcome("SUCCESS", "done", usage=TokenUsage(input_tokens=5, total_tokens=5))
+
+        orch.codex.execute_step = AsyncMock(side_effect=worker)
+        tasks = [
+            task(),
+            task(id="t2", role="core_logic", depends_on=["t1"]),
+            task(id="t3", role="security_review", depends_on=["t2"]),
+        ]
+        paused = await planned_run(orch, repo, tasks)
+        rid = paused["id"]
+        assert paused["status"] == "PAUSED_QUOTA", paused["error"]
+        assert paused["base_sha"] != paused["wip_commit_sha"]
+        assert seen == [None] and paused["steps"][2]["execution_status"] == "INTERRUPTED"
+        assert paused["steps"][2]["token_usage"]["total_tokens"] == 13
+        assert await orch.recover_on_boot() == []
+        await asyncio.gather(*(orch.resume_run(rid) for _ in range(5)))
+        await orch._run_tasks[rid]
+        final = orch.db.get_run(rid)
+        assert final["status"] == "SUCCEEDED", final["error"]
+        assert seen == [None, "thread", "review"]
+        assert final["base_sha"] == paused["base_sha"]
+        assert final["worktree_path"] == paused["worktree_path"]
+        assert final["wip_commit_sha"] != paused["wip_commit_sha"]
+        assert final["steps"][2]["dispatch_count"] == 2
+        assert final["steps"][2]["attempt"] == 1
+        assert final["steps"][2]["token_usage"]["total_tokens"] == 18
+        orch.agy.execute_step.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+def test_restart_records_new_checkpoint_and_refuses_drift(orch, repo):
+    async def run():
+        wt = await engine.create_peer_worktree(str(repo), "restart")
+        db = orch.db
+        db.create_run("restart", str(repo), "goal", False, False)
+        db.update_run(
+            "restart",
+            status="RUNNING",
+            worktree_path=wt.worktree_path,
+            branch_name=wt.branch_name,
+            base_sha=wt.base_sha,
+        )
+        orch._insert_plan_steps("restart", [task()], False)
+        for state in ("PREFLIGHT", "RUNNING"):
+            db.transition_step("restart:t1", state)
+        path = repo.parent / wt.worktree_path / "partial"
+        path.write_text("in progress")
+        await orch.recover_on_boot()
+        recovered = db.get_run("restart")
+        assert recovered["status"] == "RECOVERED"
+        assert recovered["base_sha"] == wt.base_sha
+        assert recovered["wip_commit_sha"] != wt.base_sha
+        assert recovered["timeline"][-1]["kind"] == "attempt_interrupted"
+        assert await orch.recover_on_boot() == []
+        path.write_text("external edits")
+        with pytest.raises(ValueError, match="changed"):
+            await orch.resume_run("restart")
+        assert "restart" not in orch._run_tasks
+        path.write_text("in progress")
+        orch.agy.execute_step = AsyncMock(return_value=WorkerOutcome("SUCCESS", "ok"))
+        await orch.resume_run("restart")
+        await orch._run_tasks["restart"]
+        assert db.get_run("restart")["status"] == "SUCCEEDED"
+        orch.agy.execute_step.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+def test_restart_during_approved_check_does_not_repeat_agent(orch, repo, monkeypatch):
+    async def run():
+        started = asyncio.Event()
+
+        async def stall(*args, **kwargs):
+            started.set()
+            await asyncio.Future()
+
+        monkeypatch.setattr(engine, "capture", stall)
+        orch.codex.execute_step = AsyncMock(return_value=WorkerOutcome("SUCCESS", "code", exit_code=0))
+        first = await planned_run(orch, repo, [task(role="core_logic", verify_cmd="pytest")])
+        rid = first["id"]
+        await orch.approve_run(rid, approved_commands=["pytest"])
+        await asyncio.wait_for(started.wait(), 3)
+        await orch.shutdown()
+        restarted = engine.OrchestratorEngine(orch.cfg, orch.db, orch.quota, AsyncMock())
+        restarted.codex.execute_step = AsyncMock(side_effect=AssertionError("duplicate dispatch"))
+        await restarted.recover_on_boot()
+        assert orch.db.get_run(rid)["summary"]["verification_status"] == "ERROR"
+        check = AsyncMock(return_value=(0, b"ok", b""))
+        monkeypatch.setattr(engine, "capture", check)
+        await restarted.resume_run(rid)
+        await restarted._run_tasks[rid]
+        final = orch.db.get_run(rid)
+        assert final["status"] == "SUCCEEDED", final["error"]
+        assert final["summary"]["verification_status"] == "PASSED"
+        assert final["steps"][1]["dispatch_count"] == 1
+        restarted.codex.execute_step.assert_not_called()
+        check.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+def test_failed_turn_reports_usage(monkeypatch, repo):
+    frame = json.dumps(
+        {
+            "type": "turn.failed",
+            "error": {"message": "usage limit reached"},
+            "usage": {"input_tokens": 21, "cached_input_tokens": 5, "output_tokens": 4},
+        }
+    )
+    fake_cli(monkeypatch, codex, f"import sys;sys.stdin.read();print({frame!r})")
+    outcome = asyncio.run(
+        codex.CodexAdapter(hybrid_config()).execute_step(
+            "r",
+            "s",
+            str(repo),
+            "gpt-6.3-astra",
+            "high",
+            "read-only",
+            "work",
+            None,
+            AsyncMock(),
+            AsyncMock(),
+        )
+    )
+    assert outcome.status == "QUOTA_EXHAUSTED"
+    assert outcome.usage.total_tokens == 25 and outcome.usage.cache_read_tokens == 5
+
+
+def test_independent_reviewer_must_follow_writes(orch, repo):
+    orch.cfg.roles["security_review"].reviewer = True
+    orch.codex.execute_step = AsyncMock()
+    orch.agy.execute_step = AsyncMock()
+    run = asyncio.run(planned_run(orch, repo, [task(), task(id="t2", role="security_review")]))
+    assert run["status"] == "FAILED" and "must depend" in run["error"]
+    assert len(run["steps"]) == 1
+    orch.codex.execute_step.assert_not_called()
+    orch.agy.execute_step.assert_not_called()
+
+
+def test_reverted_tree_has_no_source_changes(repo):
+    from backend.worktree import checkpoint_wip, source_changes
+
+    async def compare():
+        start = await checkpoint_wip(str(repo), "baseline")
+        marker = repo / "example"
+        marker.write_text("change")
+        changed = await checkpoint_wip(str(repo), "edit")
+        assert await source_changes(str(repo), start, changed)
+        marker.unlink()
+        reverted = await checkpoint_wip(str(repo), "revert")
+        assert start != reverted and not await source_changes(str(repo), start, reverted)
+
+    asyncio.run(compare())
+
+
+def test_agy_quota_exit_retains_reported_usage(monkeypatch, tmp_path):
+    monkeypatch.setattr(antigravity, "check_antigravity_zero_overage", lambda: (True, []))
+    frame = json.dumps(
+        {
+            "event": "result",
+            "result": {"status": "ERROR", "usage": {"input_tokens": 41, "output_tokens": 9}},
+        }
+    )
+    fake_cli(
+        monkeypatch,
+        antigravity,
+        f"""import sys
+sys.stdin.read()
+print({frame!r})
+print('AGY_ERROR: {{"status":"RESOURCE_EXHAUSTED","retryable":true}}', file=sys.stderr)
+sys.exit(3)
+""",
+    )
+    adapter = antigravity.AntigravityAdapter(hybrid_config(), tmp_path)
+    outcome = asyncio.run(
+        adapter.run_structured_plan(
+            "r",
+            str(tmp_path),
+            "gemini-4-neon",
+            "high",
+            "plan",
+            get_project_root() / "plan.schema.json",
+            AsyncMock(),
+            AsyncMock(),
+        )
+    )
+    assert outcome.status == "QUOTA_EXHAUSTED" and outcome.usage.total_tokens == 50
+
+
+def test_live_dag_to_external_acceptance(orch, repo):
+    from pathlib import Path
+
+    from backend.acceptance import Evidence, ReviewRequest
+    from backend.worktree import checkpoint_wip
+
+    async def run():
+        orch.cfg.roles["security_review"].reviewer = True
+        orch.cfg.profiles["default"].verification_mode = "external"
+
+        async def write(**kwargs):
+            (Path(kwargs["worktree_path"]) / "file").write_text("B")
+            return WorkerOutcome("SUCCESS", "done", exit_code=0)
+
+        orch.agy.execute_step = AsyncMock(side_effect=write)
+        orch.codex.execute_step = AsyncMock(
+            side_effect=[
+                WorkerOutcome(
+                    "SUCCESS",
+                    structured_output={
+                        "verdict": "ACCEPT_FOR_CONFINED_VERIFICATION",
+                        "findings": "Verify separately",
+                    },
+                    exit_code=0,
+                ),
+                WorkerOutcome(
+                    "SUCCESS",
+                    structured_output={"verdict": "ACCEPTED", "findings": "Prior concern resolved"},
+                    exit_code=0,
+                ),
+            ]
+        )
+        initial = await planned_run(
+            orch, repo, [task(), task(id="t2", role="security_review", depends_on=["t1"])]
+        )
+        rid = initial["id"]
+        checkpoint = initial["wip_commit_sha"]
+        assert checkpoint != initial["base_sha"]
+        assert initial["summary"]["verification_status"] == "NOT_CONFIGURED"
+        assert initial["summary"]["review_verdict"] == "ACCEPT_FOR_CONFINED_VERIFICATION"
+        assert not initial["summary"]["merge_allowed"]
+        flow = orch.acceptance
+        pending = await flow.submit(
+            rid,
+            Evidence(
+                revision=0,
+                checkpoint=checkpoint,
+                scope="default",
+                procedure="manual",
+                version="1",
+                environment="isolated",
+                outcome="PASSED",
+                summary="observed",
+                references=["log-id"],
+                verifier="operator",
+                limitations="single configuration",
+            ),
+        )
+        assert not pending["summary"]["merge_allowed"]
+        started = await flow.submit(
+            rid,
+            ReviewRequest(
+                revision=1, checkpoint=checkpoint, reviewers=pending["reviewers"], share_summaries=True
+            ),
+        )
+        child = started["acceptance_history"][-1]["child"]
+        if child in orch._run_tasks:
+            await orch._run_tasks[child]
+        final = await flow.inspect(rid)
+        assert final["summary"]["acceptance"] == "ACCEPTED" and final["summary"]["merge_allowed"]
+        assert initial["steps"] == final["steps"]
+        orch.agy.execute_step.assert_awaited_once()
+        orch.agy.run_structured_plan.assert_awaited_once()
+        (Path(initial["worktree_path"]) / "file").write_text("C")
+        await checkpoint_wip(initial["worktree_path"], "later change")
+        stale = await flow.inspect(rid)
+        assert not stale["summary"]["merge_allowed"]
+        assert stale["summary"]["review_status"] == stale["summary"]["external_status"] == "STALE"
+        assert final["acceptance_history"] == stale["acceptance_history"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("provider", ["openai", "antigravity"])
+@pytest.mark.parametrize("tool", [False, True])
+def test_evidence_review_transport(monkeypatch, tmp_path, provider, tool):
+    """Exercise the real adapters with a synthetic CLI, including a misleading successful exit."""
+    verdict = {"verdict": "ACCEPTED", "findings": "all criteria checked"}
+    schema = tmp_path / "review.json"
+    schema.write_text(json.dumps(engine.REVIEW_SCHEMA))
+    if provider == "openai":
+        module = codex
+        frames = [
+            {"type": "item.started", "item": {"type": "command_execution"}},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(verdict)}},
+            {"type": "turn.completed"},
+        ]
+    else:
+        module = antigravity
+        monkeypatch.setattr(module, "check_antigravity_zero_overage", lambda: (True, []))
+        frames = [
+            {"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "command"}},
+            {"event": "result", "result": {"status": "SUCCESS", "structured_output": verdict}},
+        ]
+    stream = "\n".join(json.dumps(frame) for frame in (frames if tool else frames[1:]))
+
+    async def spawn(cmd, cwd, env):
+        assert cwd == str(tmp_path)
+        if provider == "openai":
+            assert cmd[cmd.index("-s") + 1] == "read-only"
+            assert cmd[-3:] == ["resume", "saved", "-"]
+            assert {
+                "features.shell_tool=false",
+                "features.unified_exec=false",
+                "mcp_servers={}",
+                'web_search="disabled"',
+                "--skip-git-repo-check",
+                "--output-schema",
+            } <= set(cmd[:-3])
+        else:
+            settings = json.loads(cmd[cmd.index("--settings") + 1])
+            assert settings["toolPermission"] == "request-review"
+            assert settings["permissions"] == {"allow": [], "deny": ["command(regex:.*)"]}
+            assert "--disable-slash-commands" in cmd and "--conversation" in cmd
+            assert cmd[cmd.index("--add-dir") + 1] == cwd
+        source = f"import sys; sys.stdin.read(); print({stream!r})"
+        return await spawn_cli_worker([sys.executable, "-c", source], cwd, env)
+
+    monkeypatch.setattr(module, "spawn_cli_worker", spawn)
+    cfg = hybrid_config()
+    if provider == "openai":
+        worker = codex.CodexAdapter(cfg).execute_step(
+            "r",
+            "s",
+            str(tmp_path),
+            "gpt-6.3-astra",
+            "high",
+            "read-only",
+            "review",
+            "saved",
+            AsyncMock(),
+            AsyncMock(),
+            output_schema_path=schema,
+            evidence_only=True,
+        )
+    else:
+        worker = antigravity.AntigravityAdapter(cfg, tmp_path).run_structured_plan(
+            "r",
+            str(tmp_path),
+            "gemini-4-neon",
+            "high",
+            "review",
+            schema,
+            AsyncMock(),
+            AsyncMock(),
+            resume_conversation_id="saved",
+            evidence_only=True,
+        )
+    result = asyncio.run(worker)
+    assert result.status == ("HARD_ERROR" if tool else "SUCCESS")
+    if not tool:
+        assert result.structured_output == verdict
 
 
 def test_sandbox_omission_is_read_only():

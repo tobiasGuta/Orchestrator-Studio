@@ -6,8 +6,13 @@ import json
 import pathlib
 import sqlite3
 import threading
+import uuid
 from collections.abc import Iterator
 from typing import Any
+
+from .results import command, summarize, verification_event, verification_status
+
+_STEP_QUERY = "SELECT steps.*, runs.simulate AS simulated FROM steps JOIN runs ON runs.id=steps.run_id"
 
 TASK_STATES: set[str] = {
     "QUEUED",
@@ -17,6 +22,7 @@ TASK_STATES: set[str] = {
     "PAUSED_QUOTA",
     "OVERLOAD_BACKOFF",
     "CRASH_RECOVERY",
+    "REPLAN_REQUESTED",
     "VERIFICATION_GATE",
     "SUCCEEDED",
     "FAILED",
@@ -26,7 +32,15 @@ VALID_STEP_TRANSITIONS: dict[str, set[str]] = {
     "QUEUED": {"AWAITING_APPROVAL", "PREFLIGHT", "FAILED"},
     "AWAITING_APPROVAL": {"QUEUED", "PREFLIGHT", "FAILED"},
     "PREFLIGHT": {"RUNNING", "PAUSED_QUOTA", "FAILED"},
-    "RUNNING": {"VERIFICATION_GATE", "PAUSED_QUOTA", "OVERLOAD_BACKOFF", "CRASH_RECOVERY", "FAILED"},
+    "REPLAN_REQUESTED": {"FAILED"},
+    "RUNNING": {
+        "REPLAN_REQUESTED",
+        "VERIFICATION_GATE",
+        "PAUSED_QUOTA",
+        "OVERLOAD_BACKOFF",
+        "CRASH_RECOVERY",
+        "FAILED",
+    },
     "PAUSED_QUOTA": {"PREFLIGHT", "FAILED"},
     "OVERLOAD_BACKOFF": {"RUNNING", "PREFLIGHT", "FAILED"},
     "CRASH_RECOVERY": {"PREFLIGHT", "FAILED"},
@@ -195,13 +209,168 @@ class StateDB:
             )
 
         with self.tx() as conn:
-            if not any(row["name"] == "display_name" for row in conn.execute("PRAGMA table_info(runs)")):
-                conn.execute("ALTER TABLE runs ADD COLUMN display_name TEXT")
-            if not any(row["name"] == "base_branch" for row in conn.execute("PRAGMA table_info(runs)")):
-                conn.execute("ALTER TABLE runs ADD COLUMN base_branch TEXT")
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS acceptance (
+                    id TEXT PRIMARY KEY,
+                    parent TEXT NOT NULL REFERENCES runs(id),
+                    revision INTEGER NOT NULL,
+                    kind TEXT NOT NULL CHECK(kind IN ('evidence','requirements','review')),
+                    child TEXT UNIQUE REFERENCES runs(id),
+                    identity TEXT NOT NULL,
+                    details TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(parent, revision)
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS corrections (
+                    child TEXT PRIMARY KEY REFERENCES runs(id),
+                    parent TEXT NOT NULL REFERENCES runs(id),
+                    root TEXT NOT NULL REFERENCES runs(id),
+                    generation INTEGER NOT NULL CHECK(generation > 0),
+                    attempt INTEGER NOT NULL CHECK(attempt > 0),
+                    start_sha TEXT NOT NULL,
+                    parent_revision INTEGER NOT NULL,
+                    details TEXT NOT NULL,
+                    CHECK(child != parent AND child != root),
+                    UNIQUE(parent, attempt)
+                )
+            """)
+            conn.execute("""CREATE TABLE IF NOT EXISTS plan_revisions (
+                run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                version INTEGER NOT NULL, created TEXT NOT NULL,
+                payload TEXT NOT NULL, binding TEXT NOT NULL,
+                decision TEXT, decided TEXT, evidence TEXT,
+                PRIMARY KEY(run_id, version)
+            )""")
+            additions = {
+                "runs": {
+                    "adaptive_json": "TEXT",
+                    "base_branch": "TEXT",
+                    "display_name": "TEXT",
+                    "source_changes": "INTEGER",
+                    "status": "TEXT",
+                },
+                "steps": {
+                    "verification_status": "TEXT",
+                    "execution_status": "TEXT",
+                    "reviewer": "INTEGER NOT NULL DEFAULT 0",
+                    "review_verdict": "TEXT",
+                    "blocker_kind": "TEXT",
+                    "resolved_json": "TEXT",
+                    "checkpoint_sha": "TEXT",
+                    "dispatch_count": "INTEGER NOT NULL DEFAULT 0",
+                    "plan_version": "INTEGER NOT NULL DEFAULT 1",
+                    "retired": "INTEGER NOT NULL DEFAULT 0",
+                    "handoff_json": "TEXT",
+                    "supplied_json": "TEXT",
+                },
+            }
+            for table, columns in additions.items():
+                existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+                for name, definition in columns.items():
+                    if name not in existing:
+                        conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+
+    def link_correction(self, child, parent, details):
+        prior = parent["lineage"]
+        with self.tx() as conn:
+            conn.execute(
+                "INSERT INTO corrections VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    child,
+                    parent["id"],
+                    prior["root"] if prior else parent["id"],
+                    prior["generation"] + 1 if prior else 1,
+                    len(parent["corrections"]) + 1,
+                    parent["wip_commit_sha"],
+                    parent["revision"],
+                    json.dumps(details),
+                ),
+            )
+
+    def is_task_worktree(self, path):
+        with self.read() as conn:
+            return bool(
+                conn.execute("SELECT 1 FROM runs WHERE worktree_path=? LIMIT 1", (path,)).fetchone()
+            )
+
+    def append_acceptance(self, run, kind, details, child=None):
+        with self.tx() as conn:
+            conn.execute(
+                "INSERT INTO acceptance VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    uuid.uuid4().hex,
+                    run["id"],
+                    run["revision"] + 1,
+                    kind,
+                    child,
+                    json.dumps(run["identity"]),
+                    json.dumps(details),
+                    utc_now_iso(),
+                ),
+            )
+
+    def acceptance_history(self, run_id):
+        with self.read() as conn:
+            rows = conn.execute(
+                """SELECT * FROM acceptance
+                   WHERE parent=? ORDER BY revision""",
+                (run_id,),
+            )
+            history = []
+            for row in rows:
+                item = dict(row)
+                item.update(json.loads(item.pop("details")))
+                item["identity"] = json.loads(item["identity"])
+                if item["child"]:
+                    item.update(
+                        conn.execute(
+                            "SELECT status,error FROM runs WHERE id=?", (item["child"],)
+                        ).fetchone()
+                    )
+                    item["results"] = [
+                        {
+                            k: step[k]
+                            for k in (
+                                "id",
+                                "role",
+                                "model",
+                                "provider",
+                                "effort",
+                                "status",
+                                "review_verdict",
+                                "blocker_kind",
+                                "resolved_findings",
+                                "output_text",
+                                "checkpoint_sha",
+                                "dispatch_count",
+                                "token_usage",
+                            )
+                        }
+                        for step in self.list_steps(item["child"])
+                    ]
+                history.append(item)
+            return history
+
+    def original_workspace(self, run_id):
+        with self.read() as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM events WHERE run_id=? AND kind='worktree_ready' ORDER BY id LIMIT 1",
+                (run_id,),
+            ).fetchone()
+            return json.loads(row[0]) if row else {}
 
     def delete_history(self, run_id: str) -> bool:
         with self.tx() as conn:
+            if conn.execute(
+                "SELECT 1 FROM corrections WHERE parent=? OR child=? OR root=?", (run_id,) * 3
+            ).fetchone():
+                return False
+            if conn.execute(
+                "SELECT 1 FROM acceptance WHERE parent=? OR child=?", (run_id, run_id)
+            ).fetchone():
+                return False
             return (
                 conn.execute(
                     "DELETE FROM runs WHERE id = ? AND status IN ('SUCCEEDED', 'FAILED')", (run_id,)
@@ -243,6 +412,8 @@ class StateDB:
             "base_branch",
             "base_sha",
             "wip_commit_sha",
+            "source_changes",
+            "adaptive_json",
             "plan_summary",
             "display_name",
             "error",
@@ -266,6 +437,7 @@ class StateDB:
             if not row:
                 return None
             run = dict(row)
+            run["adaptive"] = json.loads(run.pop("adaptive_json") or "{}")
             run["simulate"] = bool(run["simulate"])
             run["require_approval"] = bool(run["require_approval"])
             profile = self.run_profile(run_id)
@@ -289,20 +461,77 @@ class StateDB:
                     step["role_name"] = (
                         profile.get("roles", {}).get(step["role"], {}).get("name") or step["role"]
                     )
+            self._summarize(run, run["steps"], profile)
             run["sessions"] = self.list_worker_sessions(run_id)
             # Keep all attempt boundaries even after verbose logs exceed the UI event limit.
             run["timeline"] = [
                 dict(event)
                 for event in conn.execute(
-                    """SELECT step_id, kind, created_at FROM events WHERE run_id = ?
+                    """SELECT step_id, kind, created_at,
+                       json_extract(payload_json, '$.status') AS verification_status,
+                       json_extract(payload_json, '$.output') AS output
+                   FROM events WHERE run_id = ?
                    AND kind IN ('step_dispatched','verification_result','step_failed',
                                 'paused_quota','overload_backoff','plan_generated',
-                                'run_cancelled','run_error','attempt_interrupted')
+                                'run_cancelled','run_error','attempt_interrupted','replan_requested','replan_proposed',
+                                'replan_rejected','replan_approved','replan_started','replan_paused','replan_validation_failed',
+                                'replan_checkpointed','replan_limit_reached','plan_revision_activated',
+                                'replan_retry_limit','replan_checkpoint_failed',
+                                'handoff_created','handoff_injected','handoff_diagnostic')
                    ORDER BY id""",
                     (run_id,),
                 )
             ]
+            commands = {s["id"]: s["verify_cmd"] for s in run["steps"]}
+            for event in run["timeline"]:
+                output = event.pop("output")
+                if event["kind"] == "verification_result":
+                    event["verification_status"] = verification_status(
+                        commands.get(event["step_id"]),
+                        event["verification_status"],
+                        output,
+                        run["simulate"],
+                    )
             return run
+
+    def _summarize(self, run, steps, profile):
+        with self.read() as conn:
+            edge = conn.execute("SELECT * FROM corrections WHERE child=?", (run["id"],)).fetchone()
+            run["lineage"] = None
+            if edge:
+                link = dict(edge)
+                link.update(json.loads(link.pop("details")))
+                run["lineage"] = link
+            run["corrections"] = [
+                dict(r)
+                for r in conn.execute(
+                    """SELECT child, generation, attempt, status FROM corrections JOIN runs ON child=runs.id
+                   WHERE parent=? ORDER BY attempt""",
+                    (run["id"],),
+                )
+            ]
+            row = conn.execute("SELECT parent FROM acceptance WHERE child=?", (run["id"],)).fetchone()
+            run["review_of"] = row[0] if row else None
+            run["merged"] = not run["simulate"] and bool(
+                conn.execute(
+                    "SELECT 1 FROM events WHERE run_id=? AND kind='run_merged' LIMIT 1", (run["id"],)
+                ).fetchone()
+            )
+        history = self.acceptance_history(run["id"])
+        run["revision"] = len(history)
+        run["acceptance_history"] = history
+        if run.get("source_changes") is not None:
+            run["source_changes"] = bool(run["source_changes"])
+        run["summary"] = summarize(run, steps, profile)
+
+    def interrupted_runs(self) -> list[str]:
+        with self.read() as conn:
+            return [
+                row["id"]
+                for row in conn.execute(
+                    "SELECT id FROM runs WHERE status IN ('QUEUED','RUNNING','PLANNING','PAUSING_FOR_REPLAN','REPLANNING')"
+                )
+            ]
 
     def list_runs(self, limit: int = 30) -> list[dict[str, Any]]:
         with self.read() as conn:
@@ -315,8 +544,15 @@ class StateDB:
             out = []
             for row in rows:
                 d = dict(row)
+                d.pop("adaptive_json", None)
                 d["simulate"] = bool(d["simulate"])
                 d["require_approval"] = bool(d["require_approval"])
+                if d["status"] == "SUCCEEDED" and d["source_changes"] != 0 and not d["simulate"]:
+                    d["unchecked"] = True
+                self._summarize(d, self.list_steps(d["id"]), self.run_profile(d["id"]))
+                d.pop("acceptance_history")
+                if d["lineage"]:
+                    d["lineage"].pop("context")
                 out.append(d)
             return out
 
@@ -328,8 +564,8 @@ class StateDB:
                 INSERT INTO steps (
                     id, run_id, task_id, title, role, provider, model, effort, base_effort,
                     sandbox, escalate_json, goal, target_files_json, verify_cmd, depends_on_json,
-                    status, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    reviewer, verification_status, status, created_at, updated_at,plan_version,retired
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,?,?)
                 """,
                 (
                     step["id"],
@@ -345,11 +581,15 @@ class StateDB:
                     json.dumps(step.get("escalate_to", [])),
                     step["goal"],
                     json.dumps(step.get("target_files", [])),
-                    step.get("verify_cmd"),
+                    command(step.get("verify_cmd")),
                     json.dumps(step.get("depends_on", [])),
+                    int(step.get("reviewer", False)),
+                    "PENDING" if command(step.get("verify_cmd")) else "NOT_CONFIGURED",
                     step.get("status", "QUEUED"),
                     now,
                     now,
+                    step.get("plan_version", 1),
+                    int(step.get("retired", False)),
                 ),
             )
         return self.get_step(step["id"])  # type: ignore[return-value]
@@ -360,17 +600,43 @@ class StateDB:
         d["target_files"] = json.loads(d.pop("target_files_json") or "[]")
         d["depends_on"] = json.loads(d.pop("depends_on_json") or "[]")
         d["token_usage"] = json.loads(d.pop("token_usage_json") or "{}")
+        d["handoff"] = json.loads(d.pop("handoff_json") or "null")
+        d["supplied"] = json.loads(d.pop("supplied_json") or "[]")
+        d["reviewer"] = bool(d["reviewer"])
+        d["resolved_findings"] = json.loads(d.pop("resolved_json") or "[]")
+        d["verify_cmd"] = command(d["verify_cmd"])
+        d["dispatch_count"] = max(d["attempt"], d["dispatch_count"])
+        d["execution_status"] = d["execution_status"] or (
+            "SUCCEEDED"
+            if d["status"] == "SUCCEEDED"
+            else "UNKNOWN"
+            if d["status"] == "FAILED"
+            else "PENDING"
+        )
+        d["verification_status"] = verification_status(
+            d["verify_cmd"],
+            d["verification_status"],
+            d["verify_output"],
+            d.pop("simulated"),
+            pending=d["status"] not in {"SUCCEEDED", "FAILED"},
+        )
+        if d["verification_status"] in {"NOT_CONFIGURED", "SKIPPED"}:
+            d["verify_output"] = None
         return d
 
     def get_step(self, step_id: str) -> dict[str, Any] | None:
         with self.read() as conn:
-            row = conn.execute("SELECT * FROM steps WHERE id = ?", (step_id,)).fetchone()
+            row = conn.execute(
+                _STEP_QUERY + " WHERE steps.id = ?",
+                (step_id,),
+            ).fetchone()
             return self._hydrate_step(row) if row else None
 
     def list_steps(self, run_id: str) -> list[dict[str, Any]]:
         with self.read() as conn:
             rows = conn.execute(
-                "SELECT * FROM steps WHERE run_id = ? ORDER BY created_at ASC, task_id ASC",
+                _STEP_QUERY
+                + " WHERE run_id = ? AND retired=0 ORDER BY steps.created_at ASC, task_id ASC",
                 (run_id,),
             ).fetchall()
             return [self._hydrate_step(r) for r in rows]
@@ -389,6 +655,14 @@ class StateDB:
             "output_text",
             "structured_json",
             "verify_output",
+            "verification_status",
+            "execution_status",
+            "review_verdict",
+            "blocker_kind",
+            "resolved_json",
+            "checkpoint_sha",
+            "dispatch_count",
+            "supplied_json",
             "token_usage",
         }:
             raise ValueError("Invalid step field")
@@ -409,12 +683,50 @@ class StateDB:
             updates = self._step_updates(fields)
             if "token_usage" in updates:
                 updates["token_usage_json"] = json.dumps(updates.pop("token_usage"))
+            if new_status == "FAILED":
+                current_step = self.get_step(step_id)
+                if current_step["execution_status"] == "PENDING":
+                    updates.setdefault("execution_status", "SKIPPED")
+                if current_step["verification_status"] == "PENDING":
+                    updates.setdefault("verification_status", "SKIPPED")
             updates["status"] = new_status
             updates["updated_at"] = utc_now_iso()
             cols = ", ".join(f"{k} = ?" for k in updates)
             vals = list(updates.values()) + [step_id]
             conn.execute(f"UPDATE steps SET {cols} WHERE id = ?", vals)
+            if new_status in {
+                "SUCCEEDED",
+                "FAILED",
+                "PAUSED_QUOTA",
+                "CRASH_RECOVERY",
+                "REPLAN_REQUESTED",
+            }:
+                conn.execute(
+                    "UPDATE worker_sessions SET status=?, pid=NULL, pgid=NULL, updated_at=? WHERE step_id=?",
+                    (new_status, updates["updated_at"], step_id),
+                )
             return self.get_step(step_id)  # type: ignore[return-value]
+
+    def complete_worker(self, step_id, **fields):
+        from . import knowledge
+
+        with self.tx() as conn:
+            if self.get_step(step_id)["status"] == "SUCCEEDED":
+                return None
+            step = self.transition_step(step_id, "SUCCEEDED", **fields)
+            record = knowledge.build(step, utc_now_iso())
+            if record is None:
+                return self.record_event(step["run_id"], "handoff_omitted", {}, step_id)
+            conn.execute(
+                "UPDATE steps SET handoff_json=? WHERE id=?", (knowledge.encode(record), step_id)
+            )
+            if record["validation"] != "fallback" or record["truncated"]:
+                return self.record_event(
+                    step["run_id"],
+                    "handoff_created" if record["validation"] == "validated" else "handoff_diagnostic",
+                    {k: record[k] for k in ("validation", "attempt", "truncated")},
+                    step_id,
+                )
 
     def update_step_fields(self, step_id: str, **fields: Any) -> dict[str, Any]:
         if not fields:
@@ -433,7 +745,7 @@ class StateDB:
         placeholders = ",".join("?" for _ in statuses)
         with self.read() as conn:
             rows = conn.execute(
-                f"SELECT * FROM steps WHERE status IN ({placeholders}) ORDER BY updated_at ASC",
+                _STEP_QUERY + f" WHERE steps.status IN ({placeholders}) ORDER BY steps.updated_at ASC",
                 statuses,
             ).fetchall()
             return [self._hydrate_step(r) for r in rows]
@@ -571,6 +883,34 @@ class StateDB:
             ).fetchone()
             return bool(row and json.loads(row[0]).get("commands", {}).get(step_id) == command)
 
+    def revisions(self, rid):
+        with self.read() as conn:
+            records = []
+            for row in conn.execute(
+                "SELECT * FROM plan_revisions WHERE run_id=? ORDER BY version", (rid,)
+            ):
+                item = dict(row)
+                item["payload"] = json.loads(item["payload"])
+                item["evidence"] = json.loads(item["evidence"] or "null")
+                records.append(item)
+            return records
+
+    def add_revision(self, rid, version, payload, binding):
+        with self.tx() as conn:
+            conn.execute(
+                "INSERT INTO plan_revisions(run_id, version, created, payload, binding) VALUES(?,?,?,?,?)",
+                (rid, version, utc_now_iso(), json.dumps(payload), binding),
+            )
+
+    def decide_revision(self, rid, version, decision, evidence):
+        with self.tx() as conn:
+            if not conn.execute(
+                """UPDATE plan_revisions SET decision=?, decided=?, evidence=?
+                WHERE run_id=? AND version=? AND decision IS NULL""",
+                (decision, utc_now_iso(), json.dumps(evidence), rid, version),
+            ).rowcount:
+                raise ValueError("Revision is no longer pending")
+
     def file_warnings(self, run_id: str) -> list[dict]:
         with self.read() as conn:
             rows = conn.execute(
@@ -588,14 +928,23 @@ class StateDB:
                 (run_id, limit),
             ).fetchall()
             out = []
+            commands = {s["id"]: s["verify_cmd"] for s in self.list_steps(run_id)}
+            simulated = conn.execute("SELECT simulate FROM runs WHERE id=?", (run_id,)).fetchone()
             for r in reversed(rows):
+                payload = json.loads(r["payload_json"])
+                if r["kind"] == "verification_result":
+                    cmd = commands.get(r["step_id"])
+                    status = verification_status(
+                        cmd, payload.get("status"), payload.get("output"), simulated[0]
+                    )
+                    payload = verification_event(cmd, status, payload.get("output"))
                 out.append(
                     {
                         "id": r["id"],
                         "run_id": r["run_id"],
                         "step_id": r["step_id"],
                         "kind": r["kind"],
-                        "payload": json.loads(r["payload_json"]),
+                        "payload": payload,
                         "created_at": r["created_at"],
                     }
                 )

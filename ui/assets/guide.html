@@ -65,9 +65,9 @@
           and worker to start. Choose <b>Apply changes</b>. You can replace these selections before saving.
         </li>
         <li>
-          Choose <b>+ Role</b> for each missing role below. New roles join the selected profile as workers and
-          start read-only. Expand each role, pick Antigravity or Codex, and check its model, permissions and
-          effort.
+          Open <b>Manage roles</b> to search all profiles’ roles. Choose <b>+ Role</b> for each missing
+          role. New roles start read-only. Choose a provider, model and effort, then check permissions.
+          You can add the role as a worker now or leave it unassigned.
         </li>
         <li>
           Fill in the
@@ -114,9 +114,24 @@
       </p>
       <h3>Keep profiles independent</h3>
       <p>
-        Editing a shared role affects future runs in every profile that uses it. Choose
-        <b>Duplicate</b> before changing its provider, instructions or effort for one profile. Deselect the
-        original in that profile. Remember profile saves a path preference in this browser.
+        <b>Role settings</b> shows the selected planner and workers in order. Disabled workers stay
+        visible but receive no tasks. Open a shared role to see the profiles it affects. Choose
+        <b>Edit shared role</b> for a change across those profiles, or <b>Duplicate for this profile</b>
+        to replace just this assignment. Review instructions that refer to role IDs. Studio copies them
+        unchanged. Cancelling a duplicate creates nothing.
+      </p>
+      <p>
+        <b>Apply changes</b> keeps a draft while you switch profiles. <b>Save</b> writes all pending
+        changes together. <b>Discard</b> restores the saved settings. Remember profile saves a path
+        preference in this browser.
+      </p>
+      <p>
+        To retire a role, open <b>Manage roles</b>, select <b>Edit</b> and clear <b>Enabled</b>.
+        First replace it in any profile where it is the planner, last enabled worker or last required
+        independent reviewer. A required reviewer must be an enabled read-only worker.
+        If another editor saves changes, use <b>Review changes</b> to compare your draft before reloading.
+        To delete a role, remove all assignments in <b>Edit profile</b> first. The <b>Unassigned</b>
+        filter helps you find roles kept for future use.
       </p>
     </article>
     <article id="roles" data-title="Role templates">
@@ -231,7 +246,8 @@
       </dl>
       <h3>Configure a retry</h3>
       <p>
-        For a Medium implementation role, try <code>high, xhigh</code> in <b>Escalation Ladder</b> if both
+        For a Medium implementation role, open <b>Advanced settings</b> and try
+        <code>high, xhigh</code> in <b>Escalation ladder</b> if both
         levels are offered. On an eligible verification retry Studio chooses the next higher listed effort on
         the same model. Leave it empty to keep effort fixed. Retry limits and repeated failures can stop the
         run earlier.
@@ -277,6 +293,11 @@
     </article>
     <article id="review" data-title="Approval & merge">
       <h2>Check the work before merging</h2>
+      <p>Open <b>Engineering goal</b> for the original text. Both goals and corrective objectives
+        accept up to 32,000 characters. A warning keeps oversized text available for editing.</p>
+      <p>Expand a task’s <b>Results</b> for its report or raw response. Choose <b>Fullscreen</b> for a reading snapshot and press Escape to return. On narrow screens, the graph lists each task with its dependencies. In <b>Live stream</b>,
+        search by text, task or event category. Scroll up to pause following. Choose <b>Jump to latest</b>
+        to resume. Copy the filtered events or the complete saved log. Use <b>Raw JSON</b> for diagnostics.</p>
       <h3>Before approval</h3>
       <p>
         In <b>Run monitor</b>, select a graph node to inspect its task. Check the assigned role, sandbox,
@@ -293,14 +314,90 @@
         <code>npm test</code> or <code>cargo test</code>. A configured <code>studio-test</code> runner uses the exact project arguments shown at approval. Even with Require approval off,
         planned host commands need approval.
       </p>
+      <h3>Execution and acceptance</h3>
+      <p>
+        Orchestration can finish successfully while a reviewer requests changes. Enable
+        <b>Independent reviewer</b> on a read-only worker to request a structured verdict.
+        Schedule that worker after all edits. Studio leaves prose-only reviews unconfirmed.
+      </p>
+      <p>
+        In <b>Edit profile</b>, you can require independent acceptance or a passing check at
+        the final checkpoint. These settings apply to new runs. They add no tasks or commands.
+        A conditional verdict calls for further verification. Only an accepted verdict clears
+        a structured review. For projects verified elsewhere, choose <b>External</b>, list the
+        required scopes and require independent acceptance. Choose <b>Both</b> to also require
+        a Studio check. All configured Studio commands must pass.
+      </p>
+      <h3>Verify outside Studio</h3>
+      <ol>
+        <li>
+          Open <b>Verification</b> on the original successful run. For an older run, use
+          <b>Apply acceptance requirements</b> to strengthen its policy without editing the original
+          profile. Select <b>Recheck checkpoint</b> and verify the exact commit in your environment.
+        </li>
+        <li>
+          Use <b>Record external verification</b> once per scope. Include limitations and a reference or
+          digest. Studio records an operator report. It cannot authenticate the verifier or the outcome.
+          References are never opened. Omit secrets. A correction must name the previous record and
+          explain why. Only the latest report per scope counts. Previous results remain in history.
+        </li>
+        <li>
+          Inspect the diff, findings and report summaries before authorizing <b>Request follow-up review</b>.
+          This uses subscription quota and sends the listed inputs to the reviewers. It skips planning
+          and implementation. Open the linked review in history for quota recovery and cancellation.
+        </li>
+        <li>
+          A new round replaces earlier approval immediately. All assigned reviewers must accept.
+          Changed evidence requires another review. Cancelled or interrupted attempts grant no approval.
+          A new review alone cannot clear <b>Changes required</b> or <b>Blocked</b>.
+        </li>
+      </ol>
+      <p>
+        A dirty worktree or a different commit makes evidence stale. Recheck the original clean
+        checkpoint or start a new run for a changed implementation. Make the final merge decision
+        on the latest eligible implementation.
+      </p>
+      <h3>Correct a rejected implementation</h3>
+      <p>
+        <b>Retry</b> repeats the goal from the development repository’s current HEAD.
+        <b>Start corrective run</b> opens a new worktree at the unmerged parent checkpoint.
+        To use it from a follow-up review, first open <b>Reviewed implementation</b>.
+      </p>
+      <ol>
+        <li>
+          Check the findings and required permissions. <b>Changes required</b> permits a correction
+          when the checkpoint is valid. <b>Blocked</b> requires an explicit implementation
+          classification. Resolve missing authority, evidence or safety conditions separately.
+        </li>
+        <li>
+          Select a saved profile with a writer and independent reviewer. Edit the objective,
+          review the combined requirements and confirm sharing the listed history with the providers.
+          This starts a live run. Approval requirements carry forward.
+        </li>
+        <li>
+          Follow <b>Related runs</b> to inspect history. In <b>Diff</b>, compare the correction with
+          the parent or the cumulative changes with the original baseline. Keep all worktrees intact.
+        </li>
+        <li>
+          Collect fresh required evidence on the corrected checkpoint. Each independent reviewer
+          must account for every inherited finding before acceptance. For a conditional decision,
+          record external verification and request follow-up review on this generation.
+        </li>
+        <li>
+          Merge only the latest eligible implementation. The original destination must be clean
+          and still at its recorded baseline. If it advanced, inspect the new HEAD and replan.
+          After a failed or cancelled correction, reopen its parent to start another attempt.
+        </li>
+      </ol>
       <h3>Before Merge Branch</h3>
       <ol>
         <li>
           Read the reviewer’s message in <b>Live stream</b>. A completed review can still report defects.
         </li>
         <li>
-          Open <b>Verification</b>. Look for the actual command, exit status and test count. “No verify_cmd
-          specified” means Studio ran no test command for that step.
+          Open <b>Verification</b>. Look for the actual command, exit status and test count. “Verification
+          not configured” means Studio ran no host command for that step. Dry runs and runs with
+          no changes have no merge action.
         </li>
         <li>
           Inspect <b>Diff</b> for unrelated edits, changed assertions and sensitive files. Investigate
@@ -338,7 +435,9 @@
       <p>
         Leave the worktree intact. With automatic resumption, Studio checks again after the reset and buffer.
         For manual recovery use <b>Verify Quota &amp; Resume</b>. A fresh check must confirm capacity. To
-        choose different agents, start a new run explicitly.
+        choose different agents, start a new run explicitly. Studio checks the saved branch and
+        checkpoint before resuming. If verification was interrupted after a confirmed agent exit,
+        resuming can repeat the approved check.
       </p>
       <h3>Resume or retry?</h3>
       <p>

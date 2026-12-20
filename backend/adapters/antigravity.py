@@ -7,12 +7,14 @@ import pathlib
 import re
 from typing import Any
 
+from ..adaptive import check_dispatch
 from ..config import (
     OrchestratorConfig,
     RoleConfig,
     build_sanitized_env,
     check_antigravity_zero_overage,
 )
+from ..knowledge import event_text, final_object
 from ..proc import (
     drain_stderr,
     get_pgid,
@@ -150,8 +152,10 @@ class AgyResidentWorker:
         log_file: str,
         resume_conversation_id: str | None = None,
         schema_path: pathlib.Path | None = None,
+        evidence_only: bool = False,
     ):
         self.schema_path = schema_path
+        self.evidence_only = evidence_only
         self.binary = binary
         self.model = model
         self.effort = effort
@@ -170,9 +174,12 @@ class AgyResidentWorker:
         if self.proc is not None and self.proc.returncode is None:
             return
 
-        settings_json = json.dumps(
-            build_agy_settings(self.worktree_path, self.sandbox, self.enable_sandbox)
-        )
+        settings = build_agy_settings(self.worktree_path, self.sandbox, self.enable_sandbox)
+        if self.evidence_only:
+            if self.sandbox != "read-only" or not self.schema_path:
+                raise ValueError("Evidence review requires read-only structured output")
+            settings["permissions"] = {"allow": [], "deny": ["command(regex:.*)"]}
+        settings_json = json.dumps(settings)
         cmd: list[str] = [
             self.binary,
             "--input-format",
@@ -197,6 +204,7 @@ class AgyResidentWorker:
         if self.conversation_id:
             cmd.extend(["--conversation", self.conversation_id])
 
+        check_dispatch()
         self.proc = await spawn_cli_worker(cmd, cwd=self.worktree_path, env=build_sanitized_env())
         self._stderr_task = asyncio.create_task(drain_stderr(self.proc.stderr))
         assert self.proc.stdout is not None
@@ -240,7 +248,9 @@ class AgyResidentWorker:
             return outcome
 
     async def _turn(self, prompt, on_event, on_session_id):
+        check_dispatch()
         await self.start()
+        check_dispatch()
         assert self.proc is not None and self.proc.stdin is not None and self._stdout_iter is not None
 
         frame = {"event": "user", "message": {"content": prompt}}
@@ -257,8 +267,10 @@ class AgyResidentWorker:
         turn_had_fresh_error = write_failed
         result_obj: dict[str, Any] | None = None
 
+        turn_usage = TokenUsage()
+
         async def _consume_turn() -> None:
-            nonlocal turn_had_fresh_error, result_obj
+            nonlocal turn_had_fresh_error, result_obj, turn_usage
             async for ev in self._stdout_iter:
                 ev_type = ev.get("event")
                 if ev_type == "init":
@@ -277,7 +289,9 @@ class AgyResidentWorker:
                 elif ev_type == "step_update":
                     su = ev.get("step_update", {})
                     stype = su.get("step_type")
-                    if stype == "error_message":
+                    if stype == "error_message" or (
+                        self.evidence_only and (su.get("tool_name") or stype == "tool")
+                    ):
                         turn_had_fresh_error = True
                     await on_event(
                         "step_update",
@@ -286,7 +300,7 @@ class AgyResidentWorker:
                             "step_type": stype,
                             "state": su.get("state"),
                             "tool_name": su.get("tool_name"),
-                            "text_delta": su.get("text_delta"),
+                            "text_delta": event_text(su.get("text_delta")),
                             "duration_seconds": su.get("duration_seconds"),
                         },
                     )
@@ -296,6 +310,11 @@ class AgyResidentWorker:
                     if cid:
                         self.conversation_id = cid
                         await on_session_id(cid, self.proc.pid, get_pgid(self.proc))
+                    raw_usage = result_obj.get("usage")
+                    if raw_usage:
+                        turn_usage = _diff_agy_usage(self._prev_usage, raw_usage)
+                        self._prev_usage = dict(raw_usage)
+                        await on_event("usage_reported", {"engine": "antigravity", "usage": turn_usage.to_dict()})
                     if not self.schema_path:
                         return
                 else:
@@ -314,13 +333,10 @@ class AgyResidentWorker:
                     status=status,
                     external_session_id=self.conversation_id,
                     error_message=msg,
+                    usage=turn_usage,
                     reset_after_seconds=reset,
                     exit_code=rc,
                 )
-
-        raw_usage = result_obj.get("usage") or {}
-        turn_usage = _diff_agy_usage(self._prev_usage, raw_usage)
-        self._prev_usage = dict(raw_usage)
 
         status_str = str(result_obj.get("status", "")).upper()
         response_text = str(result_obj.get("response") or "")
@@ -380,7 +396,7 @@ class AgyResidentWorker:
         return WorkerOutcome(
             status="SUCCESS",
             response_text=response_text,
-            structured_output=structured,
+            structured_output=structured if structured is not None or self.schema_path else final_object(response_text),
             external_session_id=self.conversation_id,
             usage=turn_usage,
             exit_code=rc,
@@ -445,6 +461,7 @@ class AntigravityAdapter:
         on_event: EventCallback,
         on_session_id: SessionCallback,
         resume_conversation_id=None,
+        evidence_only=False,
     ) -> WorkerOutcome:
         worker = AgyResidentWorker(
             self.cfg.providers.antigravity.binary,
@@ -456,6 +473,7 @@ class AntigravityAdapter:
             str(self.log_dir / f"agy-plan-{run_id}.log"),
             resume_conversation_id,
             schema_path,
+            evidence_only=evidence_only,
         )
         return await worker.send_turn(prompt, self.cfg.policy.turn_timeout_sec, on_event, on_session_id)
 

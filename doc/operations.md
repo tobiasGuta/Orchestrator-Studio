@@ -24,6 +24,11 @@ Stop when idle if possible. After an unexpected exit, restart **one** server fro
 | Status | Operator action |
 | --- | --- |
 | `AWAITING_APPROVAL` | Review the plan and commands. Approve or cancel. |
+| `AWAITING_REPLAN` | Check the preserved work. Authorize another planner pass only if needed. |
+| `AWAITING_REPLAN_APPROVAL` | Compare the proposed revision, permissions and commands. Approve or reject explicitly. |
+| `REPLAN_PAUSED_QUOTA` | Resume the authorized planner after confirmed headroom. A proposal still needs approval. |
+| `REPLAN_REJECTED`, `REPLAN_FAILED` | Review the error and remaining passes. Retry planning explicitly or cancel. |
+| `REPLAN_LIMIT`, `REPLAN_CHECKPOINT_FAILED` | Preserve the checkout. See [adaptive troubleshooting](adaptive.md#recovery-and-troubleshooting). |
 | `PAUSED_QUOTA` | Follow the quota procedure above. |
 | `RECOVERED` | Check the worktree, previous events and any interrupted host test. Use **Verify Quota & Resume**. |
 | `FAILED` | Inspect the error and preserve useful changes. Retry creates a separate run. |

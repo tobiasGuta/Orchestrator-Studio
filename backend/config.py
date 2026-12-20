@@ -9,7 +9,9 @@ import tempfile
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, ValidationInfo, model_validator
+
+from .acceptance import Assurance, Mode, Scopes
 
 STRIPPED_ENV_VARS = (
     "GEMINI_API_KEY",
@@ -88,7 +90,7 @@ def parse_agy_models_output(raw_output: str) -> tuple[list[str], dict[str, list[
 
 
 class ServerConfig(BaseModel):
-    host: Literal["127.0.0.1"] = "127.0.0.1"
+    host: Literal["127.0.0.1", "0.0.0.0"] = "127.0.0.1"
     port: int = 8765
     allowed_hosts: list[str] = Field(
         default_factory=lambda: [
@@ -112,6 +114,7 @@ class PolicyConfig(BaseModel):
     allow_effort_downgrade: bool = False
     on_quota_exhausted: Literal["checkpoint_and_pause", "wait_and_resume"] = "wait_and_resume"
     quota_resume_buffer_sec: int = Field(default=90, ge=15, le=600)
+    max_replans: int = Field(default=2, ge=0, le=5)
     max_retries_per_task: int = Field(default=2, ge=0, le=5)
     max_consecutive_same_error: int = Field(default=2, ge=1, le=5)
     max_overload_retries: int = Field(default=3, ge=0, le=6)
@@ -155,6 +158,7 @@ class RoleConfig(BaseModel):
     description: str = Field(default="", max_length=500)
     instructions: str = Field(default="", max_length=8000)
     enabled: bool = True
+    reviewer: bool = False
     provider: Literal["antigravity", "openai"]
     model: str
     effort: str
@@ -163,6 +167,8 @@ class RoleConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_model_and_effort(self) -> RoleConfig:
+        if self.reviewer and self.sandbox != "read-only":
+            raise ValueError("Independent reviewers must be read-only")
         allowed = MODEL_EFFORT_CATALOG.get(self.model)
         if not allowed or (self.provider == "antigravity" and self.model in OPENAI_ALLOWED_MODELS):
             raise ValueError(f"Unsupported model for {self.provider}: {self.model}")
@@ -191,6 +197,18 @@ class RoleConfig(BaseModel):
 
 
 class Profile(BaseModel):
+    verification_mode: Mode = "none"
+    external_scopes: Scopes = Field(default_factory=lambda: ["default"])
+    external_assurance: Assurance = "operator"
+
+    @model_validator(mode="after")
+    def unique_scopes(self):
+        if len(set(self.external_scopes)) != len(self.external_scopes):
+            raise ValueError("External scopes must be distinct")
+        return self
+
+    require_review: bool = False
+    require_verification: bool = False
     name: str = Field(min_length=1, max_length=64)
     planner: str
     workers: list[str] = Field(min_length=1)
@@ -228,7 +246,7 @@ class OrchestratorConfig(BaseModel):
         return data
 
     @model_validator(mode="after")
-    def validate_profiles(self):
+    def validate_profiles(self, info: ValidationInfo):
         for key in self.roles.keys() | self.profiles.keys():
             if not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", key):
                 raise ValueError(f"Invalid role or profile ID: {key}")
@@ -244,7 +262,25 @@ class OrchestratorConfig(BaseModel):
                 raise ValueError(f"{key} references unknown workers")
             if not any(self.roles[w].enabled for w in profile.workers):
                 raise ValueError(f"{key} needs at least one enabled worker")
+        if not (info.context or {}).get("repair"):
+            self.check_reviewers()
         return self
+
+    def missing_reviewers(self):
+        return {
+            key: profile.name
+            for key, profile in self.profiles.items()
+            if profile.require_review and not any(
+                role.enabled and role.reviewer and role.sandbox == "read-only"
+                for role in (self.roles[w] for w in profile.workers)
+            )
+        }
+
+    def check_reviewers(self):
+        missing = self.missing_reviewers()
+        if missing:
+            raise ValueError("Assign an enabled read-only independent reviewer as a worker in "
+                             + ", ".join(f"{name} ({key})" for key, name in missing.items()))
 
     def snapshot(self, key: str | None = None) -> dict:
         key = self.default_profile if key is None else key
@@ -257,6 +293,11 @@ class OrchestratorConfig(BaseModel):
             "name": profile.name,
             "planner": profile.planner,
             "workers": workers,
+            "verification_mode": profile.verification_mode,
+            "external_scopes": list(profile.external_scopes),
+            "external_assurance": profile.external_assurance,
+            "require_review": profile.require_review,
+            "require_verification": profile.require_verification,
             "roles": {w: self.roles[w].model_dump() for w in [profile.planner, *workers]},
         }
 
@@ -312,12 +353,13 @@ def load_config(path: pathlib.Path | None = None) -> OrchestratorConfig:
     cfg_path = path or get_config_path()
     restore_models()
     raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
-    return OrchestratorConfig.model_validate(raw)
+    return OrchestratorConfig.model_validate(raw, context={"repair": True})
 
 
 def save_config(cfg: OrchestratorConfig, path: pathlib.Path | None = None) -> str:
     cfg_path = path or get_config_path()
-    dumped = yaml.safe_dump(cfg.model_dump(mode="json"), sort_keys=False, indent=2)
+    validated = OrchestratorConfig.model_validate(cfg.model_dump())
+    dumped = yaml.safe_dump(validated.model_dump(mode="json"), sort_keys=False, indent=2)
     _atomic_write(cfg_path, dumped)
     return dumped
 

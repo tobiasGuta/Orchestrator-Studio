@@ -6,7 +6,9 @@ This guide covers builds with the expanded role library, run monitor, acceptance
 
 ## Startup and upgrades
 
-Some builds launch with `python -m backend.serve` through `./run.sh` and read the bind address from YAML. Check `server.host` before starting. Use `127.0.0.1` and the [explicit loopback command](setup.md#install-and-launch). A value of `0.0.0.0` exposes the listener on all IPv4 interfaces. That launcher prints a new remote password for the `studio` account on each restart. HTTP Basic credentials and traffic are unencrypted. Keep Studio local and do not publish the port.
+This checkout's `./run.sh` invokes `python -m backend.serve` on `127.0.0.1` and uses the configured port. Keep the host and origin lists local. See [installation](setup.md#install-and-launch).
+
+[Plan revisions](adaptive.md) describe how work is authorized inside a run. Acceptance history records evidence and review decisions about the resulting checkpoint. A new plan approval cannot authorize a merge.
 
 [Back up the installation](operations.md#backups-and-cleanup) while idle. On startup SQLite adds missing review columns and acceptance and correction tables. Refresh the dashboard. Older verification results without reliable evidence appear as `UNKNOWN`. Open the specific run to recheck its Git state. Preserve all linked worktrees.
 

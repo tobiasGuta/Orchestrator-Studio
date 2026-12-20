@@ -1,6 +1,11 @@
 # Orchestrator Studio handbook
 
-Start with [setup](setup.md), then [run a project](runs.md). To practice quota recovery without sending a coding prompt, try the [two dry runs](runs.md#practice-without-a-live-worker). For an unattended client, start with the [dry-run API example](api.md#exercise-the-api).
+Start with [setup](setup.md), then [run a project](runs.md). To practice quota recovery without sending a coding prompt, try the [standard dry runs](runs.md#practice-without-a-live-worker). For an unattended client, start with the [dry-run API example](api.md#exercise-the-api).
+
+## Adaptive execution
+
+- [Handoffs and controlled replanning](adaptive.md) covers the five simulations, two operator decisions, revision history and recovery.
+- [V1 acceptance report](V1-ACCEPTANCE-REPORT.md) records offline validation, measured prompt sizes and the remaining live checks.
 
 ## Which guide applies?
 
@@ -8,6 +13,7 @@ The main guides describe the code shipped alongside this handbook. Some builds h
 
 | If you see… | Follow |
 | --- | --- |
+| **Dry-run scenario** or **Revision history** | [Adaptive execution](adaptive.md) and [revision API](api.md#plan-revisions) |
 | **Default** and **Coding**, with ordinary read-only review | [Run workflow](runs.md) and [configuration](configuration.md) |
 | **Manage roles**, an **Independent reviewer** option or a `revision` in `GET /api/config` | [Preview role and configuration changes](preview.md#roles-and-configuration) |
 | Run details with `summary.merge_blockers` and an `/evidence` endpoint | [Preview acceptance workflow](preview.md#decide-what-to-do-after-a-run) |

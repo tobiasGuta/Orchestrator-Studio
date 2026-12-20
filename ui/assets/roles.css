@@ -1,0 +1,280 @@
+/* The monitor and the role library share the same palette and typography. */
+.roles .roleHelp {
+  margin-top: 16px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+#assignedProfile {
+  margin-left: 6px;
+}
+.roles .roleHelp strong {
+  max-width: 100%;
+}
+#assignedCount {
+  margin-left: 4px;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+#roleStatus:not(:empty), #roleKey, #roleConstraint:not(:empty) {
+  display: block;
+  margin-top: 6px;
+}
+#rolesContainer {
+  max-height: min(48dvh, 520px);
+  margin: 4px -6px 0;
+  overflow: auto;
+}
+.assignedRole {
+  width: 100%;
+  position: relative;
+  justify-content: flex-start;
+  text-align: left;
+  padding: 12px 7px;
+  gap: 12px;
+  border: 0;
+  box-shadow: none;
+}
+.assignedRole + .assignedRole::before {
+  content: "";
+  position: absolute;
+  inset: 0 7px auto;
+  border-top: 1px solid var(--border);
+}
+.assignedRole strong {
+  font-weight: 620;
+}
+#libraryTitle:focus {
+  outline: none;
+}
+.assignedRole > span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.assignedRole .ico {
+  color: var(--muted);
+  width: 15px;
+}
+.assignedRole:hover .ico {
+  color: var(--accent);
+}
+.assignedRole small, .libraryRole small {
+  display: block;
+  margin-top: 2px;
+}
+.assignedRole .provider, .libraryRole .provider {
+  width: 25px;
+  height: 25px;
+  flex: none;
+}
+.assignedRole:focus-visible {
+  outline-offset: -3px;
+}
+body:has(#roleLibrary[open]) {
+  overflow: hidden;
+}
+#roleLibrary {
+  width: min(850px, 95vw);
+  max-width: none;
+  max-height: 92dvh;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  box-shadow: 0 22px 100px #07071655;
+  padding: 0;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+#roleLibrary[open] {
+  display: flex;
+  flex-direction: column;
+}
+#roleLibrary:has(#libraryBrowse[hidden]) {
+  width: min(610px, 95vw);
+}
+#roleLibrary::backdrop {
+  background: #080c2359;
+  backdrop-filter: blur(3px);
+}
+.libraryHeader, .libraryFooter, .roleTools, .roleChecks, .roleChecks label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.libraryHeader, .libraryFooter {
+  padding: 16px 22px;
+  flex: none;
+}
+.libraryHeader {
+  border-bottom: 1px solid var(--border);
+}
+.libraryHeader > div, .libraryFooter small {
+  min-width: 0;
+  flex: 1;
+}
+.libraryHeader .primary {
+  padding: 8px 14px;
+}
+#roleLibrary [hidden], #roleIssue:empty, #roleConstraint:empty {
+  display: none;
+}
+#libraryBrowse:not([hidden]) {
+  height: min(650px, 76dvh);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+#roleFilters {
+  display: grid;
+  grid-template-columns: 1fr 1.5fr 1fr 1fr;
+  gap: 12px;
+  padding: 18px 22px 0;
+}
+#roleSearch {
+  grid-column: 1 / -1;
+}
+#roleFilters select {
+  padding: 8px;
+}
+.libraryCount {
+  font-size: 12px;
+  margin: 16px 22px 8px;
+}
+#libraryResults {
+  overflow: auto;
+  flex: 1;
+  overscroll-behavior: contain;
+  padding: 0 22px;
+}
+.libraryRole {
+  display: grid;
+  align-items: center;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  padding: 15px 0;
+  gap: 14px;
+  border-top: 1px solid var(--border);
+}
+.libraryRole code {
+  color: var(--muted);
+  margin-left: 5px;
+  font-size: 11px;
+}
+.libraryRole .roleUsage {
+  color: var(--secondary);
+}
+.roleState {
+  color: var(--muted);
+  font-size: 12px;
+}
+.libraryFooter {
+  border-top: 1px solid var(--border);
+  background: var(--bg);
+}
+#roleLibrary button:disabled, .roles button:disabled {
+  cursor: default;
+}
+#libraryEditor {
+  overflow: auto;
+  padding: 20px 22px;
+  overscroll-behavior: contain;
+}
+.roleNotice {
+  color: var(--secondary);
+  background: var(--soft);
+  padding: 12px 14px;
+  border-radius: 10px;
+}
+.roleNotice p {
+  margin: 5px 0 0;
+}
+.roleTools, .roleChecks {
+  flex-wrap: wrap;
+}
+.roleTools {
+  justify-content: flex-end;
+}
+.roleTools .sm {
+  padding: 6px 10px;
+}
+#roleForm {
+  display: grid;
+  gap: 14px;
+  grid-template-columns: minmax(0, 1fr);
+}
+#roleForm .roleTools {
+  border-top: 1px solid var(--border);
+  padding-top: 15px;
+}
+#roleForm .remember {
+  margin-top: 0;
+}
+#roleForm #roleKey, #roleForm #roleConstraint:not(:empty) {
+  margin-top: -8px;
+}
+#roleForm summary {
+  padding: 0;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--accent);
+  font-weight: 600;
+}
+#roleForm details[open] {
+  padding-bottom: 0;
+}
+#roleForm details label {
+  margin-top: 8px;
+}
+#roleForm #deleteRole {
+  margin-right: auto;
+}
+.roleChecks {
+  gap: 12px 24px;
+}
+#assignmentNote:not([hidden]) {
+  display: block;
+  margin-top: 10px;
+}
+@media (max-width: 660px) {
+  .libraryHeader, .libraryFooter, #libraryEditor {
+    padding: 12px 14px;
+  }
+  #roleFilters {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 7px 10px;
+    padding: 12px 14px 0;
+  }
+  #libraryResults {
+    padding: 0 14px;
+  }
+  .libraryCount {
+    margin: 10px 14px;
+  }
+  .libraryRole {
+    grid-template-columns: 24px minmax(0, 1fr) auto;
+    gap: 9px;
+  }
+  .libraryRole .roleTools {
+    grid-column: 2 / -1;
+    justify-content: start;
+  }
+  .libraryRole code {
+    display: block;
+    margin-left: 0;
+  }
+  #roleForm .grid-2 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  #roleForm .roleTools button {
+    flex: auto;
+  }
+}
+@media (max-height: 590px) {
+  #libraryBrowse:not([hidden]) {
+    display: block;
+    overflow: auto;
+  }
+  #libraryResults {
+    overflow: visible;
+  }
+}

@@ -1,0 +1,137 @@
+#activeRunTitle, #activeRunMeta, #dagGrid, #graph, .step-card, #runList, #draftNote {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+#activeRunTitle h3 { margin: 0; font-size: 17px; }
+#activeRunTitle summary, .step-card summary, #configConflict summary {
+  font-weight: 570;
+  color: var(--accent);
+  padding: 7px 0;
+  font-size: 12px;
+}
+#activeRunTitle summary small { font-weight: 400; flex: 1; }
+#activeRunTitle pre, .step-card pre, #configChanges {
+  font: 13px/1.65 Inter,sans-serif;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 36vh;
+  overflow: auto;
+  padding: 12px;
+  background: var(--bg);
+  border-radius: 8px;
+}
+#configChanges, .taskResults pre { font: 12px/1.6 monospace; }
+#activeRunMeta .runResults {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
+  gap: 7px 14px;
+  margin-top: 6px;
+  padding: 13px;
+  background: var(--bg);
+  border-radius: 10px;
+}
+.mergeSummary {
+  grid-column: 1/-1;
+  border-top: 1px solid var(--border);
+  padding-top: 9px;
+  font-weight: 550;
+}
+.mergeSummary strong { color: var(--warn); margin-right: 6px; }
+.mergeSummary ul {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 275px), 1fr));
+  gap: 3px 20px;
+  margin: 6px 0 0;
+  padding-left: 16px;
+  color: var(--secondary);
+  font-weight: 400;
+}
+#resultReader {
+  width: 100vw; height: 100dvh; max-width: none; max-height: none;
+  margin: 0; border: 0; padding: 0;
+  background: var(--surface); color: var(--text);
+  overflow: hidden;
+}
+#resultReader[open] { display: grid; grid-template-rows: auto minmax(0, 1fr); }
+#resultReader .readerBar {
+  padding: 14px 4vw; border-bottom: 1px solid var(--border);
+  max-height: 26dvh; overflow: auto;
+}
+#readerTitle { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+#readerBody {
+  overflow: auto; overscroll-behavior: contain; overflow-wrap: anywhere;
+  padding: 24px max(5vw, (100vw - 850px)/2) 60px;
+}
+#readerBody pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+body:has(#resultReader[open]) { overflow: hidden; }
+#graph .nodeDeps { display: none; }
+@media (max-width: 600px) {
+  #graph .plot { display: grid; height: auto !important; width: 100% !important; gap: 10px; padding: 12px 0; }
+  #graph .plot > svg:first-child { display: none; }
+  #graph .node { position: static; width: 100%; min-width: 0; height: auto; }
+  #graph .node > * { white-space: normal; overflow-wrap: anywhere; }
+  #graph .node .nodeDeps { text-transform: none; display: block; color: var(--muted); }
+  #graph .node .nodeDeps::before { content: none; }
+}
+#taskTools, .taskActions, #logFilters, #streamTools .row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+#taskTools { margin: 10px 0; }
+#taskTools button, .taskActions button { padding: 6px 9px; }
+#dagGrid { align-items: start; }
+.step-card { min-width: 0; scroll-margin: 80px; }
+.step-card.selected { border-color: var(--accent); }
+.step-card small { display: block; }
+.step-card > b { display: block; font-size: 12px; color: var(--secondary); }
+.step-card details { margin-top: 2px; }
+.step-card summary { justify-content: space-between; }
+.step-card:has(.taskResults[open]), .step-card:has(.instructions[open]) { grid-column: 1/-1; }
+.taskResults > div { max-height: 60vh; overflow: auto; padding: 4px; }
+.taskResults > div > pre { max-height: none; }
+.taskActions { margin: 0 0 12px; }
+#logFilters { margin: 10px 0; }
+#logFilters :is(input[type=search],select) { flex: 1 1 120px; width: auto; min-width: 0; padding: 8px; }
+#logFilters label { display: flex; gap: 5px; align-items: center; }
+#streamTools .row { justify-content: flex-end; }
+#logCount { margin-right: auto; }
+#activeRunCard.logExpanded #tab-stream { height: 72vh; max-height: 72vh; }
+#tab-stream { overflow-anchor: none; overscroll-behavior: contain; }
+.ev-line { grid-template-columns: auto minmax(48px, 12%) 1fr; overflow-wrap: anywhere; }
+.ev-line b { font-size: 11px; }
+.logTool { color: #c0adff; }
+.logWarning { color: #ffcd79; }
+.logError { color: #ff9595; }
+.logResponse { color: #63eab7; }
+.logVerification { color: #80dfff; }
+#goalInput, #acceptForm textarea, #roleForm textarea { resize: vertical; min-height: 100px; }
+#goalInput:focus, #acceptForm textarea[name=objective]:focus { min-height: min(30vh, 260px); }
+#reviewerWarning:not(:empty) { display: block; margin: 10px 0; }
+@media (max-width: 600px) {
+  #activeRunTitle summary { flex-wrap: wrap; }
+  #activeRunTitle summary small { display: none; }
+  .ev-line { grid-template-columns: auto 1fr; }
+  .ev-line > span:last-child { grid-column: 1/-1; }
+  #activeRunMeta .pill { white-space: normal; }
+}
+.runResults .warn, .step-card .warn { background: transparent; }
+#graph .plot > svg { display: block; }
+#graph .graphScroll { overflow-y: hidden; }
+#activeRunMeta .runResults > span { min-width: 0; }
+#activeRunMeta .runResults > span:empty { display: none; }
+
+#scenarioOption { display:flex; align-items:center; gap:10px; flex-wrap: wrap; margin-block: 10px; }
+#scenarioOption[hidden], #adaptive[hidden] { display:none; }
+#scenario { width:auto; max-width:100%; }
+#adaptive { margin-block:12px; padding:14px; border:1px solid var(--border); border-radius:12px; font-size:13px; line-height:1.55; overflow-wrap:anywhere; }
+#adaptive summary { color:var(--accent); cursor:pointer; padding:6px 0; }
+#adaptive details details { padding-inline-start:12px; }
+#adaptive small, #tab-timeline > small { display:block; }
+#adaptive .change, #adaptive .discovery, #adaptive .assignment { padding:10px; margin-block:8px; background:var(--bg); border-radius:8px; }
+#adaptive .discovery { border-inline-start:3px solid var(--accent); }
+#adaptive .compare { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr)); gap:10px; margin-top:8px; }
+#adaptive .compare .assignment { padding:0; }
+#adaptive ul, .knowledge ul { padding-inline-start:18px; margin:3px 0 8px; }
+.knowledge { font-size:13px; line-height:1.55; }
