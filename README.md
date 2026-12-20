@@ -1,84 +1,43 @@
-# Orchestrator Studio — Cross-Subscription Local Coding Orchestrator
+# Orchestrator Studio
 
-A local, loopback-only (`127.0.0.1`) Python FastAPI + WebSocket orchestrator that coordinates **Google Antigravity CLI (`agy`)** and **OpenAI Codex CLI (`codex`)** using your existing consumer subscriptions—with **strict model & reasoning-effort pinning**, **warm prompt-cache workers**, **peer Git worktree isolation**, and **durable SQLite WAL pause-and-resume on quota limits**.
+Run Google Antigravity CLI (`agy`) and OpenAI Codex CLI (`codex`) from one local dashboard. Give Studio a Git repository and a goal. A read-only planner breaks the work into tasks, and you review the plan before workers start. Each live run gets a separate branch and Git worktree. You decide what to merge.
 
-## Architecture Highlights
+Studio uses the CLIs signed in to your consumer subscriptions. Each role keeps its provider, model and reasoning settings. If quota runs out, Studio checkpoints the work and waits for confirmed capacity. It can continue independent tasks on the other provider.
 
-* **Option A Transports:**
-  * **Antigravity (`agy >= 1.5.28`):** Persistent `agy --input-format stream-json --output-format stream-json` workers, explicit `--conversation <id>` resumption, fail-closed completion checks, and `agy usage --json` quota probes.
-  * **OpenAI Codex (`codex >= 0.177.4`):** Level-1 pinned `codex exec --json` & `codex exec ... resume <thread_id>` workers (`gpt-6.3-astra` with `low|medium|high|xhigh|max` effort), plus `codex app-server --listen stdio://` (`account/rateLimits/read`) quota probes.
-* **Strict Pinning (Zero Architecture Compromise):** Never downgrades reasoning effort or swaps models when credits run low. Instead, checkpoints dirty files as a WIP commit inside an isolated peer Git worktree, parks the blocked provider's step in `PAUSED_QUOTA`, runs any independent DAG steps assigned to the other provider, and resumes cleanly once live quota probes verify refresh.
-* **Loopback-Only Security:** Bound strictly to `127.0.0.1` with `Host` and WebSocket `Origin` checks, zero-overage preflight enforcement, and stripped API-key worker environments.
+## Try a dry run
 
-## In-app guide
+Use Python 3.11 or newer and Git. From the repository root on macOS or Linux, run
 
-Open **Guide** next to **Refresh quotas** for a walkthrough, a check of the selected profile, copyable role instructions and example goals. **Role guide** in Role settings opens the templates directly. The guide runs locally. External references open only when selected.
-
-The included Default profile is read-only. For edits, select **Coding** in New run. It uses an Antigravity planner, a Codex writer and a read-only Codex reviewer. You can also create your own profile with a `workspace-write` worker. See [the hybrid example](examples/hybrid.yaml) for an optional four-role setup. The multi-provider tests use this example independently of your saved roles.
-
-## Quickstart
-
-### 1. Sign in to the providers in your profile
-```bash
-agy login
-codex login
-```
-
-If you use Antigravity, disable Google AI credit overages in both files so automated loops stop cleanly at your plan quota:
-* `~/.gemini/config/config.json` -> `{"useAiCredits": false}`
-* `~/.gemini/antigravity-cli/settings.json` -> `{"useG1Credits": false}`
-
-### 2. Verify Your Environment
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
-
-python verify_env.py --probe-quota
+python -m pip install -r requirements.txt
+python -m uvicorn backend.main:app --host 127.0.0.1 --port 8765 --no-proxy-headers
 ```
 
-### 3. Run Unit Tests
-```bash
-pytest -q
-```
+1. Open [Studio](http://127.0.0.1:8765). Leave **Dry run** and **Require approval** checked.
+2. Choose **Coding** and enter a goal such as “Add a regression test for empty input, fix the parser, then review the diff.”
+3. Select **Launch run**. Inspect the graph and choose **Approve & Execute Plan**.
+4. Open **Run monitor** and check **Timeline**, **Verification** and **Diff**. The run should reach `SUCCEEDED`.
 
-### 4. Launch Orchestrator Studio
-```bash
-./run.sh
-# or directly:
-uvicorn backend.main:app --host 127.0.0.1 --port 8765
-```
-Open **http://127.0.0.1:8765** in your browser. You can enable **Dry-Run Simulation** in the UI to test the full FastAPI + SQLite WAL + WebSocket + Escalation + Quota Pause/Resume flow without touching any repository or spending subscription quota.
+Dry runs store history and simulate agent work, usage and changes. They don't start coding turns, run host tests or modify the target repository. Studio can still check installed CLIs and refresh quota information.
 
-## Operational Hygiene
+## Before a live run
 
-Both CLIs retain session transcripts indefinitely on disk:
-```bash
-# Clean Antigravity sessions older than 30 days
-agy conversations clean --older-than 30d --yes
+Follow the [setup and subscription checks](doc/setup.md) first. In the baseline configuration, **Default** is read-only and **Coding** pairs an Antigravity planner with a Codex writer and a read-only Codex reviewer. Check **Team overview** for the actual permissions in your saved profiles. Use an absolute path to a trusted Git checkout with at least one commit. Live planning uses quota before you approve the plan.
 
-# Check Codex log directory size periodically
-du -sh ~/.codex/log/ ~/.codex/sessions/
-```
+**Keep Studio on `127.0.0.1`.** Approved verification commands run repository code on your machine, outside the agent sandbox. Check the command output, reviewer findings and actual Git diff before merging. Studio merges locally into the branch currently checked out in the original repository.
 
-## Roles and profiles
+## Documentation
 
-Use **Role settings** to add or duplicate a role, set its permissions and model, and describe when the planner should use it. Instructions go to the role itself. Editing a shared role affects every profile that uses it. Duplicate it first for independent settings.
+| I want to… | Read |
+| --- | --- |
+| Install Studio, sign in and check readiness | [Setup](doc/setup.md) |
+| Plan work, approve commands, review results and merge | [Running a project](doc/runs.md) |
+| Choose models, build a team or tune retry limits | [Configuration reference](doc/configuration.md) |
+| Diagnose pauses, recover work or clean up disk space | [Operations and troubleshooting](doc/operations.md) |
+| Automate runs and follow events | [HTTP and WebSocket API](doc/api.md) |
+| Understand scheduling, CLI transports, storage and tests | [Architecture and development](doc/architecture.md) |
+| Use a build with structured review, external verification and corrective runs | [Preview features](doc/preview.md) |
 
-Choose a profile in **New run**. Each profile needs one enabled read-only planner and at least one other enabled role as a worker. Save changes before launching. The planner can assign only enabled workers in the selected profile. Codex remains pinned to `gpt-6.3-astra`. Antigravity model discovery caches supported settings locally in `data/agy-models.json`.
-
-The browser can remember a saved profile for a repository path. This preference stays in that browser. Studio does not load instructions from repository configuration files.
-
-In `orchestrator.yaml`, profile entries reference role IDs. Configurations without profiles use the original `planner` role and the remaining roles as workers. API clients can pass a profile ID in the optional `profile` field of `POST /api/runs`. Omitting it selects `default_profile`.
-
-New runs save a copy of their roles and instructions. Resuming uses that copy even after configuration edits. Retrying starts a new run with the current saved profile.
-
-## Running and resuming tasks
-
-Use Python 3.11 or newer. The local API permits changes to roles, profiles and policy. Edit provider and server settings in the YAML file and restart the server to apply them.
-
-Live plans may request `pytest`, `pytest -q`, `python3 -m pytest`, `npm test`, or `cargo test`. Each command requires approval even when plan approval is disabled. Approval covers retries of that step. These commands run repository code directly on the host, so only approve them for trusted repositories. API clients must include the ordered list of commands in `approved_commands` when approving a plan. A null command skips the test runner.
-
-Planning and execution both pause when quota is exhausted or cannot be confirmed. The default `wait_and_resume` policy checks again after the reset and buffer. Select `checkpoint_and_pause` for manual resumption. After a crash, review runs marked `RECOVERED` and use **Verify Quota & Resume**. Older runs without a recorded command approval cannot execute host tests and must be replanned.
-
-Independent read-only tasks from different providers can run together when neither requests a host test. Tasks that write files or run tests share the run's Git worktree and execute one at a time.
+The [documentation index](doc/README.md) explains version differences. In Studio, open **Guide** for example goals and role instructions. Contributors should read [AGENTS.md](AGENTS.md) and run `pytest -q` in the virtual environment.
