@@ -101,16 +101,19 @@ async function renderAdaptive(run) {
   const panel = $("adaptive");
   const number = ++adaptiveRequest;
   if (!run.adaptive?.active || run.status==="AWAITING_APPROVAL" || run.status==="PLANNING") {
+    panel.snapshot = null;
     panel.hidden = true;
     panel.replaceChildren();
     return;
   }
-  const signature = JSON.stringify([run.id,run.status,run.adaptive.active,run.adaptive.pass,
+  const signature = JSON.stringify([run.id,run.status,run.adaptive.active,run.adaptive.pass,run.revision_planner?.updated_at,
+    run.steps.filter(t=>t.status==="REPLAN_REQUESTED").map(t=>t.id),
     run.steps.filter(t=>t.has_handoff || t.handoff).map(t=>t.id)]);
-  if (panel.dataset.key===signature && panel.childElementCount) {
+  if (panel.dataset.key===signature && panel.snapshot?.state && panel.childElementCount) {
     for (const step of run.steps) step.handoff ??= panel.records.get(step.id);
     return;
   }
+  panel.snapshot = null;
   panel.hidden = true;
   panel.replaceChildren();
   try {
@@ -124,11 +127,15 @@ async function renderAdaptive(run) {
     panel.dataset.key=signature;
     panel.records=new Map(data.handoffs.map(h=>[h.step,h]));
     run.steps = run.steps.map(step => ({...step, handoff: step.handoff ?? panel.records.get(step.id)}));
+    panel.snapshot = data;
     revisionPanel(run,data);
+    syncOffice();
     renderTasks(run,monitorSteps(run));
   } catch (e) {
     if (number!==adaptiveRequest) return;
     panel.hidden=false;
+    panel.snapshot = {unavailable:true};
+    syncOffice();
     panel.textContent="Could not load plan details. Reselect the run to retry. "+e.message;
   }
 }

@@ -445,22 +445,39 @@ class StateDB:
             run["profile_name"] = profile["name"] if profile else None
             run["steps"] = self.list_steps(run_id)
             if profile:
-                # Dry planning has no executable step. Expose only its recorded display fields.
+                # History must reflect launch settings, including roles with no assignment.
+                # Never serialize the profile itself (instructions, policy, retry ladders).
                 planner_id = profile.get("planner")
-                planner = profile.get("roles", {}).get(planner_id)
-                if run["simulate"] and planner:
-                    run["simulated_planner"] = {
-                        "role": planner_id,
-                        "role_name": planner.get("name") or planner_id,
-                        "provider": planner["provider"],
-                        "model": planner["model"],
-                        "effort": planner["effort"],
-                        "sandbox": planner["sandbox"],
+                run["team"] = [
+                    {
+                        "role": key,
+                        "role_name": role.get("name") or key,
+                        "planner": key == planner_id,
+                        "reviewer": bool(role.get("reviewer")),
+                        **{k: role.get(k) for k in ("provider", "model", "effort", "sandbox")},
                     }
+                    for key, role in profile.get("roles", {}).items()
+                ]
+                if run["simulate"]:
+                    for member in run["team"]:
+                        if member["planner"]:
+                            run["simulated_planner"] = {
+                                k: v for k, v in member.items() if k not in {"planner", "reviewer"}
+                            }
                 for step in run["steps"]:
                     step["role_name"] = (
                         profile.get("roles", {}).get(step["role"], {}).get("name") or step["role"]
                     )
+            # A revision planner lives outside the executable graph. Keep it there.
+            if planner := run["adaptive"].get("planner"):
+                attempt = conn.execute(
+                    """SELECT id, role, task_id, title, status, provider, model, effort, sandbox,
+                              plan_version, execution_status, dispatch_count, wake_at, updated_at
+                       FROM steps WHERE id=? AND run_id=? AND retired=1 AND task_id='plan'""",
+                    (planner, run_id),
+                ).fetchone()
+                if attempt:
+                    run["revision_planner"] = dict(attempt)
             self._summarize(run, run["steps"], profile)
             run["sessions"] = self.list_worker_sessions(run_id)
             # Keep all attempt boundaries even after verbose logs exceed the UI event limit.

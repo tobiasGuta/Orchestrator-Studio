@@ -2,6 +2,11 @@
 
 Start with [setup](setup.md), then [run a project](runs.md). To practice quota recovery without sending a coding prompt, try the [standard dry runs](runs.md#practice-without-a-live-worker). For an unattended client, start with the [dry-run API example](api.md#exercise-the-api).
 
+## Agent Office
+
+- [Agent Office guide](agent-office.md) covers viewing runs, inspecting characters, understanding transfers, appearance settings and troubleshooting.
+- [V1.1 acceptance report](V1.1-ACCEPTANCE-REPORT.md) records the integrated browser scenarios, screenshots, measurements and release assessment.
+
 ## Adaptive execution
 
 - [Handoffs and controlled replanning](adaptive.md) covers the five simulations, two operator decisions, revision history and recovery.

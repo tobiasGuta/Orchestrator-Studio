@@ -53,6 +53,12 @@ Planning can pause before any worker tasks exist. The scheduler holds pending wo
 
 A per-run decision lock serializes conflicting actions. A revision activates in the same transaction that retires incomplete work and writes new command approvals. Preserved steps keep their IDs and reports. The [state diagram and recovery rules](adaptive.md#when-the-plan-stops-making-sense) apply even when initial approval was optional.
 
+## Agent Office presentation
+
+The optional [Agent Office](agent-office.md) tab uses the dashboard's selected run, history, quota reports and one WebSocket per Studio tab. [Navigation](../ui/assets/office/navigation.js) loads the ES modules on demand. The existing [adaptive panel](../ui/assets/adaptive.js) shares the results of its selected-run detail read. The [adapter](../ui/assets/office/adapter.js) groups assignments by role ID, matches receipts by step ID and compares dispatch attempts for one-shot effects. A fresh view takes a baseline without replay. See [run display fields](api.md#run-display-fields) for the additive API contract.
+
+The renderer receives cosmetic data, presentation states and bounded effects. A* paths, local animation time, the ambient sound synthesizer and the canvas have no execution callbacks. The office stores appearance by role in browser local storage and remembers its run ID in tab session storage. Dashboard navigation releases the active scene. The existing scheduler, approvals, revision checks, provider adapters and Git code remain the only execution path.
+
 ## Provider adapters
 
 The [common adapter types](../backend/adapters/base.py) describe worker outcomes, usage and the event and session callbacks. Worker settings come from the snapshot and the approved step. Model substitution and automatic effort reduction are invalid.
@@ -105,6 +111,6 @@ From the Studio root in the [virtual environment](setup.md), run
 pytest -q
 ```
 
-To include browser tests, set `STUDIO_TEST_CHROME` to a local Chrome or Chromium executable. The [acceptance report](V1-ACCEPTANCE-REPORT.md) lists the exact test commands, fixture coverage and measurements.
+The [Agent Office projection tests](../tests/office.mjs) use a local Node.js installation. To include browser tests, set `STUDIO_TEST_CHROME` to a local Chrome or Chromium executable. The [acceptance report](V1-ACCEPTANCE-REPORT.md) lists the exact test commands, fixture coverage and measurements.
 
 [Core tests](../tests/test_core.py) cover configuration, provider parsing, SQLite, Git and HTTP behavior. [Safety tests](../tests/test_safety.py) exercise plan validation, subprocess handling, model pinning, approval, quota scheduling, concurrency and recovery. Tests use temporary workspaces and simulated provider responses. They cannot confirm live CLI compatibility or available subscription quota. Use [preflight](setup.md#check-readiness) for local readiness and [dry runs](runs.md#practice-without-a-live-worker) to inspect the UI.

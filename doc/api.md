@@ -52,6 +52,18 @@ Paths below include `/api`. Replace `{id}` with the run ID.
 | `GET /api/runs/{id}/diff` | `stat` and `diff` strings relative to the original baseline. Live diffs with a worktree include historical `warnings` and their messages in `stat`. Simulations return sample data. |
 | `POST /api/runs/{id}/merge` | Merge into the recorded `run.base_branch` after human review. Append `?squash=true` for one commit. A dirty or mismatched destination returns 409. Dry merges are rejected. Supply the checkpoint and acceptance revision for evidence or corrective runs as described in [acceptance requests](preview.md#api-extensions). |
 
+## Run display fields
+
+Full run objects from `GET /api/runs/{id}` and `run_state` include the following optional fields for [Agent Office](agent-office.md). Summary lists omit them.
+
+| Field | Meaning |
+| --- | --- |
+| `team` | Roles in the saved launch profile, including unassigned workers. Each entry has `role`, `role_name`, `planner`, `reviewer`, `provider`, `model`, `effort` and `sandbox`. These are launch defaults. Use the step's pins for an assignment, including approved effort overrides or retries. |
+| `revision_planner` | When adaptive state references a revision planner, this contains its step ID, role, task ID, title, status, pins, plan version, execution status, dispatch count, wake time and update time. Revision planners remain outside the active task graph. |
+| `simulated_planner` | The existing display fields for initial dry planning, which has no executable planner row. |
+
+For older runs without a profile, use known step identities. Match `step.supplied[].step` to the full source step ID, including any revision prefix. The accompanying `truncated` flag describes delivery. Read the stored report from the source or the adaptive response. A compact WebSocket run can carry only `has_handoff` instead of the report.
+
 ## Launch fields
 
 | Field | Default and interpretation |

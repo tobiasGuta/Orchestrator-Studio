@@ -22,6 +22,14 @@ python -m uvicorn backend.main:app --host 127.0.0.1 --port 8765 --no-proxy-heade
 
 Dry runs store history and simulate agent work, usage and changes. They don't start coding turns, run host tests or modify the target repository. Studio can still check installed CLIs and refresh quota information.
 
+## Watch a run in Agent Office
+
+Open **Agent Office** beside **Dashboard** to follow a live or dry run on the original AgentHQ pixel-art floor. Pick a character or use the team buttons to inspect assignments, shared quota and received reports. **Run monitor** returns to the selected run for approvals, recovery and Git decisions. Opening the office never starts a worker.
+
+See the [Agent Office guide](doc/agent-office.md) for a dry-run walkthrough and the [V1.1 acceptance report](doc/V1.1-ACCEPTANCE-REPORT.md) for browser and performance results.
+
+[![Agent Office showing two source reports delivered to a writer](doc/agent-office/handoffs.png)](doc/agent-office.md)
+
 ## Pass findings between tasks and revise a plan
 
 Choose **Two explorers → writer** in **Dry-run scenario** to see how a writer receives reports from both direct dependencies. Open **Handoff** on a completed task to inspect its findings, constraints and decisions.

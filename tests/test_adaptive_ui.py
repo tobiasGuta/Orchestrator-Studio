@@ -1,11 +1,13 @@
 """Studio, WebSocket, HTTP and CDP, all confined to a disposable project."""
 
+import asyncio
 import base64
 import importlib.util
 import os
 import shutil
 import socket
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -20,7 +22,14 @@ pytest_plugins = ["test_roles"]
 
 
 @pytest.fixture
-def studio(tmp_path, monkeypatch):
+def studio(studio_service):
+    with studio_service() as running:
+        yield running
+
+
+@pytest.fixture
+def studio_service(tmp_path, monkeypatch):
+    """Allow a second server to reopen the same disposable database and address."""
     monkeypatch.setattr(config, "get_project_root", lambda: tmp_path)
     monkeypatch.setattr(engine, "get_project_root", lambda: tmp_path)
     shutil.copytree(ROOT / "ui", tmp_path / "ui")
@@ -28,13 +37,21 @@ def studio(tmp_path, monkeypatch):
         shutil.copy(
             source, tmp_path / ("orchestrator.yaml" if source.suffix == ".yaml" else source.name)
         )
+    return serve_studio
+
+
+@contextmanager
+def serve_studio(port=0):
     spec = importlib.util.spec_from_file_location("backend.adaptive_fixture", ROOT / "backend/main.py")
     m = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(m)
     m.quota_monitor.get_all = AsyncMock(return_value={})
     m.engine._run_live_worker = AsyncMock(side_effect=AssertionError("No live workers"))
     with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("127.0.0.1", port))
+        if port:
+            asyncio.run(m.engine.recover_on_boot())
         host = "127.0.0.1:" + str(sock.getsockname()[1])
         url = "http://" + host
         m.cfg.server.allowed_hosts.append(host)
