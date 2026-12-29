@@ -10,7 +10,7 @@ Studio checks available capacity before each live dispatch, including planning. 
 
 On a quota pause the engine records a Git checkpoint, a reason and an estimated `wake_at`. It holds other pending work on that provider within the run. Independent work on the other provider can finish first. The run can still show `RUNNING` while a step is paused.
 
-1. Choose **Refresh quotas**. Inspect the pool and both reset times. If a probe failed, run `python verify_env.py --probe-quota` in the Studio environment and fix login, settings or connectivity.
+1. Studio refreshes both providers every 30 seconds while a dashboard is connected. Choose **Refresh quotas** for an immediate check. Inspect the pool and both reset times. If a probe failed, run `python verify_env.py --probe-quota` in the Studio environment and fix login, settings or connectivity.
 2. With `wait_and_resume`, leave the server running. It checks for due steps every 15 seconds. The default buffer adds 90 seconds to the reset. Without a usable reset, a failed preflight schedules another check after five minutes plus the buffer. A worker-reported pause can use a provider delay or one hour plus the buffer.
 3. With `checkpoint_and_pause`, choose **Verify Quota & Resume** when ready. You can also use this action before an automatic wake. Live resumption requires a fresh positive reading. Refreshing the dashboard alone does not resume work.
 4. Confirm a `run_resumed` event and check the step's model and effort. If capacity is still unavailable the step stays paused. Preserve the run and wait for the next check.

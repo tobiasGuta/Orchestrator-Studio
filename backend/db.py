@@ -9,6 +9,8 @@ import threading
 from collections.abc import Iterator
 from typing import Any
 
+from .office import character_slots
+
 TASK_STATES: set[str] = {
     "QUEUED",
     "AWAITING_APPROVAL",
@@ -258,7 +260,17 @@ class StateDB:
     def run_profile(self, run_id: str) -> dict | None:
         with self.read() as conn:
             row = conn.execute("SELECT snapshot FROM run_profiles WHERE run_id=?", (run_id,)).fetchone()
-            return json.loads(row[0]) if row else None
+            if not row:
+                return None
+            profile = json.loads(row[0])
+            # Older discussions did not store the original roster positions.
+            if profile.get("discussion") and "character_slots" not in profile and profile.get("source_run"):
+                parent = conn.execute(
+                    "SELECT snapshot FROM run_profiles WHERE run_id=?", (profile["source_run"],)
+                ).fetchone()
+                if parent:
+                    profile["character_slots"] = character_slots(json.loads(parent[0]))
+            return profile
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
         with self.read() as conn:
@@ -275,6 +287,16 @@ class StateDB:
             if profile:
                 # Dry planning has no executable step. Expose only its recorded display fields.
                 planner_id = profile.get("planner")
+                run["team"] = [
+                    {"role": key, "role_name": role.get("name") or key, "planner": key == planner_id,
+                     **{k: role.get(k) for k in ("provider", "model", "effort", "sandbox")}}
+                    for key, role in profile.get("roles", {}).items()
+                ]
+                for member in run["team"]:
+                    if slot := profile.get("character_slots", {}).get(member["role"]):
+                        member["character_slot"] = slot
+                run["discussion"] = bool(profile.get("discussion"))
+                run["source_run"] = profile.get("source_run")
                 planner = profile.get("roles", {}).get(planner_id)
                 if run["simulate"] and planner:
                     run["simulated_planner"] = {
@@ -290,6 +312,15 @@ class StateDB:
                         profile.get("roles", {}).get(step["role"], {}).get("name") or step["role"]
                     )
             run["sessions"] = self.list_worker_sessions(run_id)
+            if run.get("status") == "FAILED":
+                replan = conn.execute(
+                    """SELECT kind, json_extract(payload_json, '$.run_id') AS child
+                       FROM events WHERE run_id=? AND kind IN ('replan_started','replan_failed')
+                       ORDER BY id DESC LIMIT 1""",
+                    (run_id,),
+                ).fetchone()
+                if replan:
+                    run["replacement_plan"] = replan["child"]
             if run.get("status") in {"AWAITING_VERIFICATION", "SUCCEEDED"}:
                 run["review_warnings"] = [
                     warning["message"]
@@ -307,7 +338,10 @@ class StateDB:
             run["timeline"] = [
                 dict(event)
                 for event in conn.execute(
-                    """SELECT step_id, kind, created_at FROM events WHERE run_id = ?
+                    """SELECT step_id, kind, created_at,
+                          CASE WHEN kind='step_dispatched' THEN json_extract(payload_json,'$.report_context') END AS context_json,
+                          CASE WHEN kind='verification_result' THEN json_extract(payload_json,'$.passed') END AS passed
+                   FROM events WHERE run_id = ?
                    AND kind IN ('step_dispatched','verification_result','step_failed',
                                 'paused_quota','overload_backoff','plan_generated',
                                 'run_cancelled','run_error','attempt_interrupted')
@@ -315,13 +349,46 @@ class StateDB:
                     (run_id,),
                 )
             ]
+            for event in run["timeline"]:
+                refs = event.pop("context_json")
+                if refs is not None:
+                    event["report_context"] = json.loads(refs)
+                if event["passed"] is None:
+                    del event["passed"]
             return run
+
+    def office_history(self, run_id):
+        """Compact replay metadata only. Never return prompts, arguments, responses or errors."""
+        with self.read() as conn:
+            rows = conn.execute(
+                """SELECT step_id, kind, created_at,
+                          json_extract(payload_json, '$.passed') AS passed,
+                          json_extract(payload_json, '$.effort') AS effort,
+                          json_extract(payload_json, '$.report_context') AS refs,
+                          CASE WHEN kind='step_failed' THEN
+                            CASE WHEN json_array_length(payload_json,'$.denied_actions') > 0 THEN 'denied'
+                                 WHEN json_extract(payload_json,'$.error') LIKE 'Verification environment/setup error%'
+                                 THEN 'setup' END END AS failure
+                   FROM events WHERE run_id=? AND kind IN
+                      ('step_dispatched','verification_requested','verification_approved','verification_result',
+                       'step_failed','step_succeeded','paused_quota','overload_backoff','plan_generated',
+                       'plan_approved','run_resumed','run_cancelled','run_error','attempt_interrupted')
+                   ORDER BY id""", (run_id,)
+            )
+            history = []
+            for row in rows:
+                event = {k: v for k, v in dict(row).items() if v is not None}
+                if "refs" in event:
+                    event["report_context"] = json.loads(event.pop("refs"))
+                history.append(event)
+            return history
 
     def list_runs(self, limit: int = 30) -> list[dict[str, Any]]:
         with self.read() as conn:
             rows = conn.execute(
                 """SELECT runs.*, json_extract(snapshot, '$.id') AS profile,
-                          json_extract(snapshot, '$.name') AS profile_name
+                          json_extract(snapshot, '$.name') AS profile_name,
+                          json_extract(snapshot, '$.discussion') AS discussion
                    FROM runs LEFT JOIN run_profiles ON run_id=runs.id ORDER BY created_at DESC LIMIT ?""",
                 (limit,),
             ).fetchall()
@@ -575,6 +642,28 @@ class StateDB:
             "payload": payload,
             "created_at": now,
         }
+
+    def claim_replan(self, run_id, failed_ids):
+        """Consume an explicit one-plan approval only for exhausted verification retries."""
+        with self.tx() as conn:
+            row = conn.execute(
+                """SELECT payload_json FROM events WHERE run_id=?
+                   AND kind IN ('plan_approved','replan_requested') ORDER BY id DESC LIMIT 1""",
+                (run_id,),
+            ).fetchone()
+            if not row or json.loads(row[0]).get("auto_replan") is not True:
+                return False
+            exhausted = {
+                row[0] for row in conn.execute(
+                    """SELECT step_id FROM events WHERE run_id=? AND kind='step_failed'
+                       AND json_extract(payload_json, '$.verification_exhausted')=1""",
+                    (run_id,),
+                )
+            }
+            if not failed_ids or set(failed_ids) != exhausted:
+                return False
+            self.record_event(run_id, "replan_requested", {})
+            return True
 
     def command_approved(self, run_id, step_id, command):
         with self.read() as conn:

@@ -52,6 +52,48 @@
         Already running? <button class="guideLink" data-chapter="review">Review a plan and merge →</button>
       </p>
     </article>
+    <article id="agent-office" data-title="Agent Office">
+      <h2>Watch your team work</h2>
+      <p>
+        Open <b>Agent Office</b> and select a run or choose <b>Saved team · idle preview</b> to explore
+        without starting work. Choose a character and click <b>Edit</b> to name them, change their look,
+        pick a station, set their walking speed or choose a celebration. Under <b>Idle animation</b>,
+        choose <b>Build a loop…</b> and add up to 12 poses. Click a numbered pose to remove it.
+        Changes stay in this browser by role ID across projects. The full name appears in the roster.
+      </p>
+      <p>
+        Click a monitor for recent activity, the whiteboard for tasks, the meeting table for handoffs,
+        the QA desk for checks, or the server rack for shared quotas. <b>Floors</b> switches between runs.
+        Select a character for time, retries, token usage and cache readings. Speech bubbles use local status
+        labels. A flying folder marks a task starting after another role’s work. <b>Report in prompt</b>
+        means Studio included an excerpt. The receiving agent may or may not have used it.
+      </p>
+      <p>
+        <b>Replay</b> appears after a run finishes. Play, pause, change speed or drag the slider to inspect
+        task milestones. Long waits are compressed. Quota readings stay current. Older runs may have fewer
+        milestones. Switching views or turning off <b>Motion</b> leaves work running.
+      </p>
+      <h3>Ask the team</h3>
+      <p>
+        Choose <b>Discuss</b> and select up to eight agents in speaking order. The question and replies
+        are saved in a separate read-only run. Find replies under <b>Handoffs</b>. Later participants
+        receive excerpts of earlier answers. Use <b>Role notebook</b> for browser-local notes shared by
+        role ID. Insert notes or reply excerpts into a follow-up to share them. Keep secrets out.
+      </p>
+      <p>
+        <b>New plan</b> asks the saved planner for a separate plan. Both actions use the current committed
+        project and a goal and task summary. Pending worktree edits stay separate. Live follow-ups use
+        subscription quota and ask for confirmation. Dry runs simulate replies.
+      </p>
+      <h3>Review changes before execution</h3>
+      <p>
+        While a plan awaits approval, drag an unstarted task onto another worker in the roster or use
+        its menu. The worker must have matching sandbox permissions. Review the new model and effort
+        in <b>Run monitor</b>. For plans with verification you can opt into one replacement plan if
+        verification retries run out. That plan needs its own approval. Use <b>Run monitor</b> for
+        approvals, diff review, resuming and merging.
+      </p>
+    </article>
     <article id="profiles" data-title="Agents & profiles">
       <h2>Choose who does the work</h2>
       <p>
@@ -331,7 +373,8 @@
       <blockquote data-copy="Environment check">python verify_env.py --probe-quota</blockquote>
       <h3>Paused for quota</h3>
       <p>
-        Refresh quotas. Check both the 5-hour and weekly windows for the relevant pool. A healthy short window
+        Quotas refresh every 30 seconds while connected. Choose <b>Refresh quotas</b> for an immediate check.
+        Check both the 5-hour and weekly windows for the relevant pool. A healthy short window
         can coexist with an exhausted week. If capacity is exhausted or cannot be confirmed, Studio pauses and
         records a worktree checkpoint.
       </p>

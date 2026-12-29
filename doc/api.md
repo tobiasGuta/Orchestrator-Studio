@@ -52,6 +52,8 @@ Paths below include `/api`. Replace `{id}` with the run ID.
 | `GET /api/runs/{id}` | `run` with steps, sessions and timeline, plus the latest 300 `events` in ascending order. |
 | `PATCH /api/runs/{id}` | Send `{"name":"Parser review"}`. Returns the updated run. |
 | `DELETE /api/runs/{id}` | Delete terminal history. Returns `{"ok":true}`. Git artifacts remain. |
+| `GET /api/runs/{id}/office` | Returns task milestones in `history` for a finished run. Returns 409 while work is pending. |
+| `POST /api/runs/{id}/office` | Start a separate discussion or plan with the saved team. Returns the new run. See [Agent Office](#agent-office). |
 | `POST /api/runs/{id}/approve` | Approve the plan and command list. Returns the run. |
 | `POST /api/runs/{id}/verify` | Submit the current diff’s `verification` object to run that command once. Stale or reused requests return 409. |
 | `POST /api/runs/{id}/resume` | No body. Recheck paused steps or resume recovered work. Inspect the returned status, which may still be paused. |
@@ -85,6 +87,19 @@ For the [example plan](runs.md#read-the-plan), an operator raising the writer to
 
 Use either `task_id` or the full step `id` per override. Supplying both for the same task is invalid. An empty object preserves all efforts. Unsupported efforts, unknown tasks or a mismatched command list fail approval. There is no separate retry endpoint. The dashboard creates a new run.
 
+Optional `role_overrides` maps task IDs to worker role IDs in the saved team. For example, `{"role_overrides":{"t1":"core_logic"}}` requests the worker’s saved provider, model, effort and escalation policy for task t1. Only unstarted tasks can move, and the sandbox must match. Combining role and effort overrides for the same task fails. The existing command approvals remain mandatory.
+
+Optional `auto_replan: true` requests one new plan when verification runs out of retries or trips the repeated-error guard. It defaults to false. A live request can consume planner quota. The original checkout must remain clean at the launch commit and branch. A setup error, denied tool, quota pause or cancellation does not trigger replanning. The failed run remains available and the new plan requires approval.
+
+## Agent Office
+
+The Office uses the dashboard’s authenticated connection. Character settings and notebooks stay in browser storage by role ID. Only text the operator inserts in a submitted message leaves the browser. Replay uses recorded task boundaries and the saved run details. It omits tool arguments, raw output and prompts from the history endpoint. Older runs can lack some boundaries.
+
+A follow-up uses the source run’s repository, simulation flag and saved profile. It starts from the current committed checkout, separate from pending worktree edits. A live follow-up requires `"confirm_live": true`. Messages must have 1 to 4000 characters. Both actions share a summary of the source goal and tasks with the new run. The original keeps its own history.
+
+- Send `{"action":"discuss","message":"Which tests cover this?","roles":["planner","implementation"]}` to request read-only replies in order from one to eight distinct team members. Replies are stored in the new run. Later participants receive bounded excerpts of successful replies as untrusted data. Discussions have no host verification or merge action.
+- Send `{"action":"replan","message":"Split the migration into smaller tasks."}` on a project run to ask its planner for a fresh plan. Execution requires approval.
+
 ## Verify a checkpoint
 
 When a live run reaches `AWAITING_VERIFICATION`, fetch `GET /api/runs/{id}/diff`. Inspect the patch, warnings and exact command. The diff ends at the requested commit. Only after operator approval, send the returned `verification` object directly as JSON to `POST /api/runs/{id}/verify`. Include all four fields, `request_id`, `step_id`, `sha` and `command`. Never automatically approve the latest request. A repair requires a fresh review even if the command is unchanged. Use the cancel endpoint to decline.
@@ -98,7 +113,7 @@ Connect to `ws://127.0.0.1:8765/ws` from Studio with Origin `http://127.0.0.1:87
 | `hello` | `runs` with up to 15 recent summaries |
 | `run_state` | Updated `run` object |
 | `event` | `event` with `id`, `run_id`, nullable `step_id`, `kind`, `payload` and UTC `created_at` |
-| `quota_update` | `quotas` with report success, error and bucket data |
+| `quota_update` | `quotas` with report success, error and bucket data. Sent after a quota POST and every 30 seconds while connected. Periodic checks bypass the cache and do not store snapshots. |
 | `config_updated` | Saved `config` and `yaml` |
 | `run_deleted` | `run_id` to remove from local history |
 

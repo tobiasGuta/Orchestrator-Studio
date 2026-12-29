@@ -1305,3 +1305,171 @@ def test_agy_denials_are_turn_local(monkeypatch, tmp_path, agy_denial_frames):
             await worker.close()
 
     asyncio.run(run())
+
+
+def test_office_reassign_only_compatible_unstarted_workers(orch, repo, monkeypatch):
+    snapshot = orch.cfg.snapshot()
+    db = orch.db
+    db.create_run("r", str(repo), "goal", False, True, profile=snapshot)
+    orch._insert_plan_steps("r", [task(verify_cmd="pytest -q"), task(id="t2", role="security_review")], True)
+    db.update_run("r", status="AWAITING_APPROVAL")
+    monkeypatch.setattr(orch, "_schedule", lambda rid: None)
+    approved = ["pytest -q"]
+    with pytest.raises(ValueError, match="Explicit approval"):
+        asyncio.run(orch.approve_run("r", role_overrides={"t1": "core_logic"}))
+    for changes in ({"t1": "planner"}, {"t1": "core_logic", "t2": "boilerplate"}, {"t3": "core_logic"}):
+        with pytest.raises(ValueError):
+            asyncio.run(orch.approve_run("r", {}, approved, changes))
+        assert db.get_step("r:t1")["role"] == "boilerplate"  # rollback of partial assignment
+        assert db.get_step("r:t1")["status"] == "AWAITING_APPROVAL"
+    with pytest.raises(ValueError, match="pinned effort"):
+        asyncio.run(orch.approve_run("r", {"t1": "low"}, approved, {"t1": "core_logic"}))
+    db.update_step_fields("r:t1", attempt=1)
+    with pytest.raises(ValueError, match="unstarted"):
+        asyncio.run(orch.approve_run("r", {}, approved, {"t1": "core_logic"}))
+    db.update_step_fields("r:t1", attempt=0)
+    orch.cfg.roles["core_logic"].effort = "low"
+    run = asyncio.run(orch.approve_run("r", {}, approved, {"t1": "core_logic"}))
+    step = run["steps"][0]
+    assert step["role"] == "core_logic"
+    for key in ("provider", "model", "effort", "sandbox", "escalate_to"):
+        assert step[key] == snapshot["roles"]["core_logic"][key]
+    assert db.command_approved("r", step["id"], approved[0])
+    with pytest.raises(ValueError, match="not awaiting"):
+        asyncio.run(orch.approve_run("r", {}, approved, {"t1": "boilerplate"}))
+
+
+@pytest.mark.parametrize("simulate, dirty", [(True, False), (False, False), (False, True)])
+def test_office_discussion_turns(orch, repo, simulate, dirty):
+    from pathlib import Path
+
+    from backend.office import OfficeRequest
+
+    snapshot = orch.cfg.snapshot()
+    for role in snapshot["roles"].values():
+        role.update(effort="low", escalate_to=[])
+    db = orch.db
+    db.create_run("parent", str(repo), "original", simulate, True, profile=snapshot)
+    prompts = []
+
+    orch.quota.get_quota.side_effect = [
+        report(0.8),
+        quota.ProviderQuotaReport("openai", True, time.time(), [
+            quota.QuotaBucket("openai", "Codex", "5h", "5h", 0.8)
+        ]),
+    ]
+
+    async def answer(run, step, prompt, resume):
+        prompts.append(prompt)
+        if dirty:
+            (Path(run["worktree_path"]) / "unexpected.txt").write_text("unapproved")
+        return WorkerOutcome("SUCCESS", response_text="PRIVATE" + "z" * 2000)
+
+    orch._run_live_worker = answer
+    orch.agy.finish_step = AsyncMock(side_effect=lambda rid, sid, result: result)
+    request = OfficeRequest(action="discuss", roles=["boilerplate", "core_logic"], message="Test?")
+
+    async def start():
+        if not simulate:
+            with pytest.raises(ValueError, match="Confirm subscription"):
+                await orch.office_followup("parent", request)
+            request.confirm_live = True
+        for roles in ([], ["unknown"], ["planner", "planner"]):
+            with pytest.raises(ValueError, match="distinct"):
+                await orch.office_followup("parent", request.model_copy(update={"roles": roles}))
+        result = await orch.office_followup("parent", request)
+        await orch._run_tasks[result["id"]]
+        return db.get_run(result["id"])
+
+    run = asyncio.run(start())
+    assert run["discussion"] and run["source_run"] == "parent"
+    assert run["simulate"] == simulate
+    assert db.get_run("parent")["status"] == "QUEUED"
+    assert not (repo / "unexpected.txt").exists()
+    assert "instructions" not in json.dumps(run["team"])
+    assert [s["role"] for s in run["steps"]] == request.roles
+    assert [m["character_slot"] for m in run["team"]] == [
+        {"group": "writer", "index": 1, "count": 1},
+        {"group": "writer", "index": 2, "count": 2},
+    ]
+    for s in run["steps"]:
+        assert s["sandbox"] == "read-only" and not s["escalate_to"] and not s["verify_cmd"]
+        assert s["model"] == snapshot["roles"][s["role"]]["model"]
+    if dirty:
+        assert run["status"] == "FAILED" and not run["wip_commit_sha"]
+        assert len(prompts) == 1
+        return
+    assert run["status"] == "SUCCEEDED", run.get("error")
+    if simulate:
+        assert not prompts
+        assert "Simulated reply" in run["steps"][1]["output_text"]
+    else:
+        assert run["base_sha"] == run["wip_commit_sha"]
+        assert len(prompts) == 2 and "PRIVATE" in prompts[1] and "z" * 1500 not in prompts[1]
+    history = db.office_history(run["id"])
+    assert "PRIVATE" not in json.dumps(history)
+    assert [e for e in history if e["kind"] == "step_dispatched"][1]["report_context"] == [
+        {"task": "t1", "truncated": not simulate}
+    ]
+
+
+def test_office_replan_is_separate_and_needs_approval(orch, repo):
+    from backend.office import OfficeRequest
+
+    snapshot = orch.cfg.snapshot()
+    orch.db.create_run("parent", str(repo), "original", True, False, profile=snapshot)
+
+    async def replan():
+        result = await orch.office_followup("parent", OfficeRequest(action="replan", message="Try again"))
+        await orch._run_tasks[result["id"]]
+        return orch.db.get_run(result["id"])
+
+    result = asyncio.run(replan())
+    assert result["status"] == "AWAITING_APPROVAL" and result["simulate"]
+    assert result["source_run"] == "parent" and result["id"] != "parent"
+    assert orch.db.run_profile(result["id"])["roles"] == snapshot["roles"]
+    assert "Try again" in result["goal"] and "original" in result["goal"]
+    assert not orch.db.get_run("parent")["steps"]
+
+
+@pytest.mark.parametrize(
+    "opt_in, failure",
+    [(False, "verify"), (True, "verify"), (True, "denied"), (True, "setup"), (True, "tamper")],
+)
+def test_office_replan_after_exhaustion_only(orch, repo, opt_in, failure):
+    db = orch.db
+    db.create_run("r", str(repo), "original", True, True, profile=orch.cfg.snapshot())
+    orch._insert_plan_steps("r", [task(verify_cmd="pytest -q")], True)
+    db.update_run("r", status="AWAITING_APPROVAL")
+    orch.cfg.policy.max_retries_per_task = 0
+    outcome = WorkerOutcome("SUCCESS", response_text="ok")
+    if failure == "denied":
+        outcome = WorkerOutcome("HARD_ERROR", denied_actions=["blocked"])
+    orch._run_simulated_worker = AsyncMock(return_value=outcome)
+    orch._run_verification_gate = AsyncMock(return_value=(False, "bad result"))
+    if failure == "tamper":
+        orch._run_verification_gate.return_value = (False, "Tamper check failed: deleted tests")
+    if failure == "setup":
+        orch._run_verification_gate.side_effect = engine.VerificationSetupError("environment/setup error")
+
+    async def run():
+        await orch.approve_run("r", auto_replan=opt_in)
+        await orch._run_tasks["r"]
+        parent = db.get_run("r")
+        assert parent["status"] == "FAILED"
+        assert orch._run_simulated_worker.await_count == 1
+        children = [r for r in db.list_runs() if r["id"] != "r"]
+        if not opt_in or failure != "verify":
+            assert not children
+            return
+        child, = children
+        assert parent["replacement_plan"] == child["id"]
+        await orch._run_tasks[child["id"]]
+        result = db.get_run(child["id"])
+        assert result["source_run"] == "r" and result["simulate"]
+        assert result["status"] == "AWAITING_APPROVAL"
+        assert all(s["attempt"] == 0 for s in result["steps"])
+        await orch._maybe_replan(parent)
+        assert len(db.list_runs()) == 2
+
+    asyncio.run(run())

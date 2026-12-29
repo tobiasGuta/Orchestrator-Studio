@@ -517,3 +517,57 @@ def test_private_launch_link_and_quota(isolated_client, monkeypatch):
     probe.assert_not_awaited()
     assert isolated_client.post("/api/quota?force=true", headers=headers).status_code == 200
     probe.assert_awaited_once_with(force=True)
+
+
+def test_dashboard_quota_refresh(isolated_client, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, call
+
+    module = isolated_client.app.state.test_module
+    reports = {"openai": {"ok": True}, "antigravity": {"ok": False, "error": "offline"}}
+    probe = AsyncMock(side_effect=[RuntimeError("temporary failure"), reports])
+    monkeypatch.setattr(module.quota_monitor, "get_all", probe)
+    tabs = [AsyncMock(), AsyncMock()]
+    clock = 0
+
+    async def tick(delay):
+        nonlocal clock
+        assert delay == 30
+        clock += delay
+        if clock == 30:
+            return  # No dashboards open.
+        if clock == 60:
+            probe.assert_not_awaited()
+            for tab in tabs:
+                await module.ws_hub.connect(tab)
+        elif clock == 120:
+            for tab in tabs:
+                await module.ws_hub.disconnect(tab)
+        elif clock >= 150:
+            raise asyncio.CancelledError
+
+    loop = SimpleNamespace(time=lambda: clock)
+    monkeypatch.setattr(module, "asyncio", SimpleNamespace(get_running_loop=lambda: loop, sleep=tick))
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(module.refresh_dashboard_quotas())
+    assert probe.await_args_list == [call(force=True), call(force=True)]
+    for tab in tabs:
+        tab.send_json.assert_awaited_once_with({"type": "quota_update", "quotas": reports})
+
+
+def test_office_api_guardrails(isolated_client):
+    module = isolated_client.app.state.test_module
+    db = module.db
+    profile = module.cfg.snapshot()
+    profile["discussion"] = True
+    db.create_run("discussion", ".", "question", True, False, profile=profile)
+    path = "/api/runs/discussion"
+    headers = {"host": "localhost:8765"}
+    assert isolated_client.get(path + "/office", headers={**headers, "X-Studio-Token": "wrong"}).status_code == 401
+    assert isolated_client.get(path + "/office", headers=headers).status_code == 409
+    for extra in ({"simulate": False}, {"confirm_live": "yes"}, {"repo_path": "/tmp"}, {"model": "other"}):
+        bad = {"action": "discuss", "message": "hello", "roles": ["planner"], **extra}
+        assert isolated_client.post(path + "/office", json=bad, headers=headers).status_code == 422
+    db.update_run("discussion", status="SUCCEEDED")
+    assert isolated_client.post(path + "/merge", headers=headers).status_code == 400
+    assert isolated_client.get(path + "/office", headers=headers).json() == {"history": []}

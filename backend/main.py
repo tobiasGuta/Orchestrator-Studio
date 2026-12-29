@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import secrets
 from pathlib import Path
 from typing import Any
@@ -9,7 +10,7 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 import verify_env
 
@@ -27,6 +28,7 @@ from .config import (
 )
 from .db import StateDB
 from .engine import OrchestratorEngine
+from .office import OfficeRequest
 from .proc import capture
 from .quota import QuotaMonitor
 from .worktree import GitFilterError, bind_peer, get_unified_diff, merge_worktree_to_main
@@ -36,6 +38,10 @@ class WebSocketHub:
     def __init__(self) -> None:
         self._clients: set[WebSocket] = set()
         self._lock = asyncio.Lock()
+
+    @property
+    def has_clients(self) -> bool:
+        return bool(self._clients)
 
     async def connect(self, ws: WebSocket) -> None:
         await ws.accept(subprotocol="studio")
@@ -103,6 +109,28 @@ async def discover_provider_models() -> dict[str, list[str]]:
     }
 
 
+DASHBOARD_QUOTA_INTERVAL_SEC = 30
+
+
+async def refresh_dashboard_quotas() -> None:
+    """Share fresh readings across connected dashboards without storing periodic snapshots."""
+    loop = asyncio.get_running_loop()
+    next_check = loop.time() + DASHBOARD_QUOTA_INTERVAL_SEC
+    while True:
+        await asyncio.sleep(next_check - loop.time())
+        next_check = loop.time() + DASHBOARD_QUOTA_INTERVAL_SEC
+        if not ws_hub.has_clients:
+            continue
+        try:
+            quotas = await quota_monitor.get_all(force=True)
+            await ws_hub.broadcast({"type": "quota_update", "quotas": quotas})
+        except Exception:
+            logging.getLogger(__name__).exception("Dashboard quota refresh failed")
+        # Skip a missed tick instead of immediately repeating a slow probe.
+        if next_check <= loop.time():
+            next_check = loop.time() + DASHBOARD_QUOTA_INTERVAL_SEC
+
+
 @contextlib.asynccontextmanager
 async def lifespan(_app: FastAPI):
     global startup_preflight, boot_recovery, discovered_provider_models
@@ -112,12 +140,16 @@ async def lifespan(_app: FastAPI):
     )
     boot_recovery = await engine.recover_on_boot()
     engine.start_background_loops()
+    quota_refresh = asyncio.create_task(refresh_dashboard_quotas())
     print(
         f"[orch] Private launch link: http://127.0.0.1:{cfg.server.port}/#token={STUDIO_TOKEN}", flush=True
     )
     try:
         yield
     finally:
+        quota_refresh.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await quota_refresh
         await engine.shutdown()
         db.close()
 
@@ -173,8 +205,10 @@ class LaunchRunRequest(BaseModel):
 
 
 class ApproveRunRequest(BaseModel):
-    effort_overrides: dict[str, str] = {}
-    approved_commands: list[str] = []
+    role_overrides: dict[str, str] = Field(default_factory=dict)
+    effort_overrides: dict[str, str] = Field(default_factory=dict)
+    approved_commands: list[str] = Field(default_factory=list)
+    auto_replan: bool = Field(default=False, strict=True)
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -360,11 +394,34 @@ async def delete_run(run_id: str):
     return {"ok": True}
 
 
+@app.get("/api/runs/{run_id}/office")
+async def office_history(run_id: str):
+    run = db.get_run(run_id)
+    if not run:
+        raise HTTPException(404, "Run not found")
+    if run["status"] not in {"SUCCEEDED", "FAILED"}:
+        raise HTTPException(409, "Replay is available when the run has finished.")
+    return {"history": db.office_history(run_id)}
+
+
+@app.post("/api/runs/{run_id}/office")
+async def office_followup(run_id: str, req: OfficeRequest):
+    try:
+        return {"run": await engine.office_followup(run_id, req)}
+    except KeyError:
+        raise HTTPException(404, "Source run not found")
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except GitFilterError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
 @app.post("/api/runs/{run_id}/approve")
 async def approve_run(run_id: str, req: ApproveRunRequest):
     try:
         run = await engine.approve_run(
-            run_id, effort_overrides=req.effort_overrides, approved_commands=req.approved_commands
+            run_id, effort_overrides=req.effort_overrides, approved_commands=req.approved_commands,
+            role_overrides=req.role_overrides, auto_replan=req.auto_replan,
         )
         return {"run": run}
     except ValueError as exc:
@@ -462,6 +519,8 @@ async def merge_run(run_id: str, squash: bool = False):
     run = db.get_run(run_id)
     if not run:
         raise HTTPException(status_code=404, detail="Run not found")
+    if run.get("discussion"):
+        raise HTTPException(400, "Read-only discussions cannot be merged.")
     if run["status"] != "SUCCEEDED":
         raise HTTPException(status_code=400, detail="Only SUCCEEDED runs can be merged.")
     if run["simulate"]:
