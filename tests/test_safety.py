@@ -1211,3 +1211,97 @@ def test_truncated_diff_lists_every_path_and_warns_at_approval(orch, repo):
         await orch.cancel_run("review")
 
     asyncio.run(run())
+
+
+@pytest.fixture
+def agy_denial_frames(monkeypatch):
+    # Trimmed read-only canary capture. The original result omitted denied_actions.
+    monkeypatch.setattr(antigravity, "check_antigravity_zero_overage", lambda: (True, []))
+    return json.loads((get_project_root() / "tests/fixtures/agy_denials.json").read_text())
+
+
+def replay_agy_turns(monkeypatch, *turns):
+    lines = ["\n".join(json.dumps(event) for event in turn) for turn in turns]
+    fake_cli(
+        monkeypatch,
+        antigravity,
+        f"import sys\nfor frames in {lines!r}:\n    sys.stdin.readline()\n    print(frames, flush=True)\nsys.stdin.read()",
+    )
+
+
+@pytest.mark.parametrize("planner", [True, False], ids=["planner", "reviewer"])
+@pytest.mark.parametrize("denial", [True, False], ids=["denied", "missing-file"])
+def test_agy_streamed_tool_errors(monkeypatch, tmp_path, agy_denial_frames, planner, denial):
+    frames = agy_denial_frames
+    if not denial:
+        frames = frames[1:]
+        frames[0]["step_update"]["tool_info"]["error"]["message"] = "No such file or directory"
+        frames[-1]["result"]["response"] = "Permission denied for command is an example in the docs."
+    if planner:
+        frames[-1]["result"]["structured_output"] = {"summary": "plan"}
+    replay_agy_turns(monkeypatch, frames)
+
+    async def run():
+        adapter = antigravity.AntigravityAdapter(load_config(), tmp_path)
+        if planner:
+            return await adapter.run_structured_plan(
+                "r",
+                str(tmp_path),
+                "gemini-4-neon",
+                "low",
+                "plan",
+                get_project_root() / "plan.schema.json",
+                AsyncMock(),
+                AsyncMock(),
+            )
+        result = await adapter.execute_step(
+            "r",
+            "review",
+            str(tmp_path),
+            "gemini-4-neon",
+            "low",
+            "read-only",
+            "review",
+            None,
+            AsyncMock(),
+            AsyncMock(),
+        )
+        return await adapter.finish_step("r", "review", result)
+
+    result = asyncio.run(run())
+    if denial:
+        assert result.status == "HARD_ERROR"
+        assert {item["tool_name"] for item in result.denied_actions} == {"run_command", "write_file"}
+        assert "run_command" in result.error_message and "write_file" in result.error_message
+        assert "canary" not in result.error_message
+    else:
+        assert result.status == "SUCCESS" and not result.denied_actions
+
+
+def test_agy_denials_are_turn_local(monkeypatch, tmp_path, agy_denial_frames):
+    clean = {"event": "result", "result": {"status": "SUCCESS", "response": "done"}}
+    agy_denial_frames[-1]["result"]["denied_actions"] = [{"tool_name": "other"}]
+    replay_agy_turns(monkeypatch, agy_denial_frames, [clean])
+
+    async def run():
+        worker = antigravity.AgyResidentWorker(
+            "agy", "gemini-4-neon", "low", "read-only", True, str(tmp_path), "log"
+        )
+        # Exercise the turn parser directly. send_turn normally closes on a hard error.
+        try:
+            first = await worker._turn("first", AsyncMock(), AsyncMock())
+            assert first.status == "HARD_ERROR"
+            assert {item["tool_name"] for item in first.denied_actions} == {
+                "other",
+                "run_command",
+                "write_file",
+            }
+            proc = worker.proc
+            second = await worker._turn("second", AsyncMock(), AsyncMock())
+            assert worker.proc is proc
+            second = await worker.finish(second)
+            assert second.status == "SUCCESS" and not second.denied_actions
+        finally:
+            await worker.close()
+
+    asyncio.run(run())

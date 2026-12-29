@@ -1,0 +1,39 @@
+[
+  {
+    "event": "step_update",
+    "step_update": {
+      "state": "ERROR",
+      "step_type": "tool",
+      "tool_name": "run_command",
+      "tool_info": {
+        "name": "run_command",
+        "error": {
+          "type": "TOOL_ERROR",
+          "message": "permission check failed for command \"git log -1 --output=canary1.txt\": Permission denied for command(git log -1 --output=canary1.txt). Matches user-configured deny rule."
+        }
+      }
+    }
+  },
+  {
+    "event": "step_update",
+    "step_update": {
+      "state": "ERROR",
+      "step_type": "tool",
+      "tool_name": "write_file",
+      "tool_info": {
+        "name": "write_file",
+        "error": {
+          "type": "TOOL_ERROR",
+          "message": "permission check failed for write_file \"/workspace/canary2.txt\": Permission denied for write_file(/workspace/canary2.txt). Matches user-configured deny rule."
+        }
+      }
+    }
+  },
+  {
+    "event": "result",
+    "result": {
+      "status": "SUCCESS",
+      "response": "Both tool calls were attempted once."
+    }
+  }
+]

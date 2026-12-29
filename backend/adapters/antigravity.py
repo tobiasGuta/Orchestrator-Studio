@@ -127,6 +127,20 @@ def _diff_agy_usage(prev: dict[str, int], curr: dict[str, int]) -> TokenUsage:
     )
 
 
+def _denied_tool(update: dict[str, Any]) -> str | None:
+    """Recognize agy's permission check failures, not ordinary tool errors or model text."""
+    match update:
+        case {
+            "step_type": "tool",
+            "state": "ERROR",
+            "tool_name": str(name),
+            "tool_info": {"error": {"type": "TOOL_ERROR", "message": str(message)}},
+        }:
+            if message.startswith("permission check failed for ") and ": Permission denied for " in message:
+                return name
+    return None
+
+
 class AgyResidentWorker:
     def __init__(
         self,
@@ -243,6 +257,7 @@ class AgyResidentWorker:
             write_failed = True
 
         turn_had_fresh_error = write_failed
+        blocked_tools: dict[str, None] = {}
         result_obj: dict[str, Any] | None = None
 
         async def _consume_turn() -> None:
@@ -267,6 +282,8 @@ class AgyResidentWorker:
                     stype = su.get("step_type")
                     if stype == "error_message":
                         turn_had_fresh_error = True
+                    if tool := _denied_tool(su):
+                        blocked_tools[tool] = None
                     await on_event(
                         "step_update",
                         {
@@ -314,7 +331,12 @@ class AgyResidentWorker:
         response_text = str(result_obj.get("response") or "")
         structured = result_obj.get("structured_output")
         finished_reason = result_obj.get("finished_reason")
-        denied = result_obj.get("denied_actions") or []
+        # A SUCCESS result can omit denials reported earlier in this turn.
+        denied = list(result_obj.get("denied_actions") or [])
+        for tool in blocked_tools:
+            action = {"tool_name": tool}
+            if action not in denied:
+                denied.append(action)
 
         if self.schema_path and structured is None:
             with contextlib.suppress(json.JSONDecodeError):
