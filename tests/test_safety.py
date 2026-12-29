@@ -327,10 +327,23 @@ def test_provider_freeze_and_resume(orch):
     asyncio.run(run())
 
 
+async def wait_for_verification(orch, rid):
+    async with asyncio.timeout(5):
+        while True:
+            run = orch.db.get_run(rid)
+            if run["status"] == "AWAITING_VERIFICATION":
+                return run["verification"]
+            assert run["status"] == "RUNNING", run
+            await asyncio.sleep(0.01)
+
+
 def test_verify_requires_exact_approval(orch, repo, monkeypatch):
     async def run():
         orch.db.create_run("r", str(repo), "goal", False, True)
-        orch.db.update_run("r", worktree_path=str(repo), base_sha="HEAD", status="AWAITING_APPROVAL")
+        peer = await engine.create_peer_worktree(str(repo), "r")
+        orch.db.update_run(
+            "r", worktree_path=peer.worktree_path, base_sha=peer.base_sha, status="AWAITING_APPROVAL"
+        )
         orch._insert_plan_steps("r", [task(verify_cmd="pytest -q")], True)
         run = orch.db.get_run("r")
         capture = AsyncMock(return_value=(0, b"ok", b""))
@@ -340,9 +353,20 @@ def test_verify_requires_exact_approval(orch, repo, monkeypatch):
         capture.assert_not_awaited()
         orch._run_live_worker = AsyncMock(return_value=WorkerOutcome("SUCCESS"))
         await orch.approve_run("r", approved_commands=["pytest -q"])
+        request = await wait_for_verification(orch, "r")
+        for key in request:
+            with pytest.raises(ValueError):
+                await orch.approve_verification("r", {**request, key: "wrong"})
+        capture.assert_not_awaited()
+        await orch.approve_verification("r", request)
+        with pytest.raises(ValueError):
+            await orch.approve_verification("r", request)
         await orch._run_tasks["r"]
         assert orch.db.get_run("r")["status"] == "SUCCEEDED"
-        capture.assert_awaited_once_with(["pytest", "-q"], str(repo), timeout=300)
+        capture.assert_awaited_once()
+        assert capture.await_args.args[0] == ["pytest", "-q"]
+        assert capture.await_args.args[1] != peer.worktree_path
+        assert capture.await_args.kwargs["timeout"] == 300
 
     asyncio.run(run())
 
@@ -825,6 +849,14 @@ def test_project_runner_approval_repair_and_warnings(orch, repo, tmp_path, monke
         assert not attempts
         registry.write_text(json.dumps({str(repo): argv}))
         await orch.approve_run(rid, approved_commands=[cmd])
+        first = await wait_for_verification(orch, rid)
+        assert attempts == ["low"]
+        await orch.approve_verification(rid, first)
+        second = await wait_for_verification(orch, rid)
+        assert second["sha"] != first["sha"]
+        with pytest.raises(ValueError):
+            await orch.approve_verification(rid, first)
+        await orch.approve_verification(rid, second)
         await orch._run_tasks[rid]
         result = orch.db.get_run(rid)
         assert result["status"] == "SUCCEEDED", result["error"]
@@ -833,5 +865,206 @@ def test_project_runner_approval_repair_and_warnings(orch, repo, tmp_path, monke
         assert any("Untracked" in msg and "ok" in msg for msg in messages)
         scope = [msg for msg in messages if "outside target_files" in msg]
         assert scope and all("unexpected" in msg and '"ok"' not in msg for msg in scope)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["read-only", "workspace-write"])
+def test_antigravity_sandbox_settings(mode, monkeypatch, tmp_path):
+    settings = antigravity.build_agy_settings(str(tmp_path), mode, True)
+    assert settings["enableTerminalSandbox"] is True
+    assert settings["permissions"]["allow"] == []
+    assert settings["toolPermission"] != "always-proceed"
+    if mode == "read-only":
+        assert {"command(*)", "write_file(*)"} <= set(settings["permissions"]["deny"])
+    with pytest.raises(ValueError):
+        antigravity.build_agy_settings(str(tmp_path), mode, False)
+    spawn = AsyncMock(side_effect=OSError("stop before launch"))
+    monkeypatch.setattr(antigravity, "spawn_cli_worker", spawn)
+    worker = antigravity.AgyResidentWorker("agy", "gemini-4-neon", "high", mode, True, str(tmp_path), "log")
+    with pytest.raises(OSError):
+        asyncio.run(worker.start())
+    cmd = spawn.await_args.args[0]
+    assert "--sandbox" in cmd
+    assert json.loads(cmd[cmd.index("--settings") + 1]) == settings
+
+
+def test_git_peer_pinning_hooks_and_diff(repo):
+    from pathlib import Path
+    from backend import worktree
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=repo)
+
+    (repo / "app.py").write_text("answer = 1\n")
+    git("add", "app.py")
+    git("commit", "-m", "base")
+    git("config", "core.hooksPath", "hooks")
+
+    async def run():
+        peer = await worktree.create_peer_worktree(str(repo), "pinned")
+        wt = Path(peer.worktree_path)
+        (wt / "hooks").mkdir()
+        hook = wt / "hooks/prepare-commit-msg"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        (wt / ".gitattributes").write_text("*.py -diff\n")
+        (wt / "app.py").write_text("answer = 2\n")
+        (wt / ".git").unlink()
+        (wt / ".git").mkdir()
+        worktree._peer_dirs.pop(wt)
+        with pytest.raises(RuntimeError, match="Unregistered"):
+            await worktree.get_porcelain_status(str(wt))
+        await worktree.bind_peer(str(repo), str(wt))
+        assert ".gitattributes" in await worktree.review_paths(str(wt), peer.base_sha)
+        for _ in range(2):
+            sha = await worktree.checkpoint_wip(str(wt), "work")
+            assert sha != peer.base_sha
+            stat, patch = await worktree.get_unified_diff(str(wt), peer.base_sha)
+            assert "+answer = 2" in patch and "Bin " not in stat
+            assert await worktree.current_branch(str(wt)) == peer.branch_name
+            assert await worktree.worktree_fingerprint(str(wt))
+        assert git("rev-parse", "HEAD").decode().strip() == peer.base_sha
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("kind", ["file", "directory", "symlink"])
+def test_checkpoint_rejects_nested_metadata(repo, kind):
+    from pathlib import Path
+    from backend import worktree
+
+    async def run():
+        peer = await worktree.create_peer_worktree(str(repo), "nested")
+        root = Path(peer.worktree_path)
+        nested = root / "ignored" / "nested" / ".git"
+        nested.parent.mkdir(parents=True)
+        (root / ".gitignore").write_text("ignored/\n")
+        if kind == "file":
+            nested.write_text("gitdir: nowhere")
+        elif kind == "symlink":
+            nested.symlink_to("nowhere")
+        else:
+            nested.mkdir()
+        with pytest.raises(RuntimeError, match="nested Git"):
+            await worktree.checkpoint_wip(str(root), "blocked")
+        assert subprocess.check_output(["git", "diff", "--cached"], cwd=root) == b""
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("replacement", ["pass", "pytestmark = pytest.mark.skip", "@pytest.mark.xfail"])
+def test_review_warnings_for_tests_and_config(orch, repo, replacement):
+    from pathlib import Path
+
+    (repo / "test_app.py").write_text("assert True\n")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "test"], cwd=repo, check=True, capture_output=True)
+
+    async def run():
+        peer = await engine.create_peer_worktree(str(repo), "review")
+        wt = Path(peer.worktree_path)
+        (wt / "test_app.py").write_text(replacement + "\n")
+        (wt / "conftest.py").write_text("collect_ignore = ['test_app.py']\n")
+        (wt / ".gitattributes").write_text("*.py -diff\n")
+        orch.db.create_run("review", str(repo), "goal", False, False)
+        orch.db.update_run("review", worktree_path=str(wt), base_sha=peer.base_sha)
+        orch._insert_plan_steps("review", [task()], False)
+        run = orch.db.get_run("review")
+        await orch._run_verification_gate(run, run["steps"][0], 1)
+        warning = orch.db.file_warnings("review")[0]["message"]
+        assert all(name in warning for name in ("test_app.py", "conftest.py", ".gitattributes"))
+
+    asyncio.run(run())
+
+
+def test_verification_excludes_ignored_files_and_secrets(orch, repo, monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.setenv("GITHUB_TOKEN", "canary")
+    monkeypatch.setenv("CUSTOM_SECRET", "canary")
+    plan = {"summary": "verify", "tasks": [task(verify_cmd="pytest -q")]}
+
+    async def worker(run, step, prompt, sid):
+        if step["task_id"] == "plan":
+            return WorkerOutcome("SUCCESS", structured_output=plan)
+        root = Path(run["worktree_path"])
+        (root / ".gitignore").write_text("ignored.txt\n")
+        (root / "ignored.txt").write_text("test")
+        (root / "test_review.py").write_text(
+            "import os, pathlib\ndef test_environment():\n"
+            "    assert 'GITHUB_TOKEN' not in os.environ\n"
+            "    assert 'CUSTOM_SECRET' not in os.environ\n"
+            "    assert os.environ['AGY_CLI_DISABLE_AUTO_UPDATE'] == 'true'\n"
+            "    assert not pathlib.Path('ignored.txt').exists()\n"
+        )
+        return WorkerOutcome("SUCCESS", response_text="written")
+
+    async def run():
+        orch._run_live_worker = worker
+        rid = (await orch.launch_run(str(repo), "verify"))["id"]
+        await orch._run_tasks[rid]
+        await orch.approve_run(rid, approved_commands=["pytest -q"])
+        pending = await wait_for_verification(orch, rid)
+        state = orch.db.get_run(rid)
+        assert pending["sha"] == state["wip_commit_sha"] != state["base_sha"]
+        await orch.approve_verification(rid, pending)
+        await orch._run_tasks[rid]
+        run = orch.db.get_run(rid)
+        assert run["status"] == "SUCCEEDED", run
+        assert "1 passed" in run["steps"][-1]["verify_output"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("action", ["cancel", "restart", "edit"])
+def test_verification_interrupted_before_execution(orch, repo, monkeypatch, action):
+    from pathlib import Path
+
+    async def run():
+        plan = {"summary": "test", "tasks": [task(verify_cmd="pytest")]}
+        orch._run_live_worker = AsyncMock(
+            side_effect=[WorkerOutcome("SUCCESS", structured_output=plan), WorkerOutcome("SUCCESS")]
+        )
+        capture = AsyncMock()
+        monkeypatch.setattr(engine, "capture", capture)
+        rid = (await orch.launch_run(str(repo), "verify"))["id"]
+        await orch._run_tasks[rid]
+        await orch.approve_run(rid, approved_commands=["pytest"])
+        approval = await wait_for_verification(orch, rid)
+        if action == "cancel":
+            await orch.cancel_run(rid)
+        elif action == "restart":
+            await orch.shutdown()
+            await orch.recover_on_boot()
+            assert orch.db.get_run(rid)["status"] == "RECOVERED"
+        else:
+            root = Path(orch.db.get_run(rid)["worktree_path"])
+            (root / "subsequent-edit").touch()
+            await orch.approve_verification(rid, approval)
+            await orch._run_tasks[rid]
+            assert "worktree changed" in orch.db.get_run(rid)["error"]
+        with pytest.raises(ValueError):
+            await orch.approve_verification(rid, approval)
+        assert rid not in orch._verification_waits
+        capture.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+def test_staged_submodule_cannot_disappear_from_review(repo):
+    from backend import worktree
+
+    async def run():
+        peer = await worktree.create_peer_worktree(str(repo), "gitlink")
+        subprocess.run(
+            ["git", "update-index", "--add", "--cacheinfo", f"160000,{peer.base_sha},vendor"],
+            cwd=peer.worktree_path,
+            check=True,
+        )
+        with pytest.raises(RuntimeError, match="Submodule"):
+            await worktree.checkpoint_wip(peer.worktree_path, "blocked")
+        with pytest.raises(RuntimeError, match="Submodule"):
+            await worktree.get_unified_diff(peer.worktree_path, peer.base_sha)
 
     asyncio.run(run())

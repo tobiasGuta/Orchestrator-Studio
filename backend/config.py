@@ -132,7 +132,7 @@ class AntigravityProviderConfig(BaseModel):
     min_version: str = "1.5.28"
     transport: Literal["stream-json"] = "stream-json"
     keep_session_warm: bool = True
-    enable_sandbox: bool = True
+    enable_sandbox: Literal[True] = True
     enforce_no_overage_credits: Literal[True] = True
     quota_cache_ttl_sec: int = Field(default=60, ge=10, le=600)
 

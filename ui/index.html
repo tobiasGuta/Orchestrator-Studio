@@ -310,6 +310,12 @@
       </div>
     </div>
     <script>
+      const launchToken = new URLSearchParams(location.hash.slice(1)).get("token");
+      if (launchToken) {
+        history.replaceState(null, "", location.pathname + location.search);
+        if (/^[a-zA-Z0-9_-]{43}$/.test(launchToken)) sessionStorage.setItem("studio-token", launchToken);
+      }
+      const studioToken = sessionStorage.getItem("studio-token");
       let state = {
         config: null,
         yaml: "",
@@ -407,7 +413,7 @@
 
       function connectWS() {
         const proto = location.protocol === "https:" ? "wss:" : "ws:";
-        const ws = new WebSocket(`${proto}//${location.host}/ws`);
+        const ws = new WebSocket(`${proto}//${location.host}/ws`, ["studio", studioToken]);
         let ping;
         ws.onopen = () => {
           $("wsDot").classList.remove("offline");
@@ -454,8 +460,8 @@
 
       async function api(path, opts = {}) {
         const res = await fetch(path, {
-          headers: { "Content-Type": "application/json" },
           ...opts,
+          headers: { "Content-Type": "application/json", ...opts.headers, "X-Studio-Token": studioToken },
         });
         if (!res.ok) {
           const body = await res.json().catch(() => ({ detail: res.statusText }));
@@ -559,7 +565,7 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
       async function refreshQuotas(force = true) {
         $("refresh").disabled = true;
         try {
-          renderQuotas(await api(`/api/quota?force=${force ? "true" : "false"}`));
+          renderQuotas(await api(`/api/quota?force=${force ? "true" : "false"}`, { method: "POST" }));
         } catch (e) {
           $("updated").textContent = e.message;
         } finally {
@@ -945,7 +951,7 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
 
       function statusPillClass(st) {
         if (st === "SUCCEEDED") return "ok";
-        if (st === "PAUSED_QUOTA" || st === "AWAITING_APPROVAL" || st === "OVERLOAD_BACKOFF") return "warn";
+        if (st === "PAUSED_QUOTA" || st === "AWAITING_APPROVAL" || st === "AWAITING_VERIFICATION" || st === "OVERLOAD_BACKOFF") return "warn";
         if (st === "FAILED") return "err";
         return "";
       }
@@ -1018,7 +1024,7 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
         for (const cmd of approved_commands) {
           if (
             !confirm(
-              `Allow ${cmd} on this computer, including retries? This runs repository code outside the worker sandbox. Approve only for a trusted repository.`,
+              `Include ${cmd} in this plan? Studio will pause for diff review before each host execution.`,
             )
           )
             return;
@@ -1060,6 +1066,9 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
         const actions = [];
         if (r.status === "AWAITING_APPROVAL") {
           actions.push(`<button class="sm ok" data-action="approveRun">Approve &amp; Execute Plan</button>`);
+        }
+        if (r.status === "AWAITING_VERIFICATION") {
+          actions.push(`<button class="sm warn" data-tab="diff">Review diff to verify</button>`);
         }
         if (["PAUSED_QUOTA", "RECOVERED"].includes(r.status)) {
           actions.push(`<button class="sm warn" data-action="resumeRun">Verify Quota &amp; Resume</button>`);
@@ -1494,7 +1503,7 @@ ${s.verify_output}`
         button.disabled = true;
         try {
           if (!body.simulate) {
-            const [fresh, config] = await Promise.all([api("/api/quota?force=true"), api("/api/config")]);
+            const [fresh, config] = await Promise.all([api("/api/quota?force=true", { method: "POST" }), api("/api/config")]);
             if (!Object.hasOwn(config.config.profiles, body.profile))
               throw new Error("Profile no longer exists.");
             savedRoles = selectedRoles(config.config, body.profile);
@@ -1546,6 +1555,7 @@ ${s.verify_output}`
         observed.set(r.id, r.status);
         const label = {
           AWAITING_APPROVAL: "Approval required",
+          AWAITING_VERIFICATION: "Review changes before verification",
           SUCCEEDED: "Run completed",
           FAILED: r.error === "Cancelled by operator" ? "Run cancelled" : "Run failed",
         }[r.status];
@@ -1696,16 +1706,36 @@ ${s.verify_output}`
       let diffRequest = 0;
       async function loadDiff(runId) {
         const request = ++diffRequest;
+        const box = $("tab-diff");
+        box.textContent = "Loading diff…";
         const data = await api("/api/runs/" + runId + "/diff");
         if (runId !== state.activeRunId || request !== diffRequest) return;
-        const box = $("tab-diff");
         box.innerHTML = `<div class="diffStat">${esc(data.stat || "No changes yet.")}</div>`;
-        if (!data.diff) return;
-        if (data.diff.length > 750000) {
+        if (data.diff?.length > 750000) {
           box.append(document.createTextNode(data.diff));
-          return;
+        } else if (data.diff) {
+          box.innerHTML += `<div class="split"><b>Before</b><b>After</b>${splitDiff(data.diff)}</div>`;
         }
-        box.innerHTML += `<div class="split"><b>Before</b><b>After</b>${splitDiff(data.diff)}</div>`;
+        const approval = data.verification;
+        if (!approval) return;
+        const label = document.createElement("div");
+        label.className = "diffStat";
+        label.textContent = `Review ${approval.step_id} at ${approval.sha.slice(0, 12)} before running ${approval.command} on this computer.`;
+        const button = document.createElement("button");
+        button.className = "sm warn";
+        button.textContent = "Run verification once";
+        button.onclick = async () => {
+          if (request !== diffRequest || state.activeRunId !== runId) return;
+          if (!confirm(`Run ${approval.command} once at ${approval.sha.slice(0, 12)}? This runs code outside the worker sandbox with access to your files and network. Approve only if you trust the code.`)) return;
+          button.disabled = true;
+          try {
+            await api(`/api/runs/${runId}/verify`, { method: "POST", body: JSON.stringify(approval) });
+          } catch (err) {
+            showError(err);
+            button.disabled = false;
+          }
+        };
+        box.append(label, button);
       }
       function renderYaml() {
         $("tab-yaml").textContent = state.yaml || "";
@@ -1768,9 +1798,14 @@ ${s.verify_output}`
           if (!target.checked) $("chkSimPause").checked = false;
         }
       });
-      refreshQuotas(false);
-      connectWS();
-      loadInitial().catch(showError);
+      if (studioToken) {
+        loadInitial().then(() => {
+          connectWS();
+          refreshQuotas(false);
+        }).catch(showError);
+      } else {
+        $("healthPills").textContent = "Open the private link printed in your Studio terminal";
+      }
     </script>
   </body>
 </html>

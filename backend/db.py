@@ -290,6 +290,13 @@ class StateDB:
                         profile.get("roles", {}).get(step["role"], {}).get("name") or step["role"]
                     )
             run["sessions"] = self.list_worker_sessions(run_id)
+            if run.get("status") == "AWAITING_VERIFICATION":
+                request = conn.execute(
+                    "SELECT payload_json FROM events WHERE run_id=? AND kind='verification_requested' "
+                    "ORDER BY id DESC LIMIT 1",
+                    (run_id,),
+                ).fetchone()
+                run["verification"] = json.loads(request[0]) if request else None
             # Keep all attempt boundaries even after verbose logs exceed the UI event limit.
             run["timeline"] = [
                 dict(event)

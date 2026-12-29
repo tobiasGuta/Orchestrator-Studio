@@ -256,6 +256,8 @@ def isolated_client(tmp_path, monkeypatch):
     import shutil
 
     shutil.copy(config.get_config_path(), tmp_path / "orchestrator.yaml")
+    (tmp_path / "ui").mkdir()
+    shutil.copy(config.get_project_root() / "ui/index.html", tmp_path / "ui")
     monkeypatch.setattr(config, "get_project_root", lambda: tmp_path)
     import importlib.util
 
@@ -266,7 +268,7 @@ def isolated_client(tmp_path, monkeypatch):
     spec.loader.exec_module(module)
     module.app.state.test_db = module.db
     module.app.state.test_module = module
-    yield TestClient(module.app)
+    yield TestClient(module.app, headers={"X-Studio-Token": module.STUDIO_TOKEN})
     module.db.close()
 
 
@@ -314,14 +316,21 @@ def test_fastapi_loopback_security_and_config_endpoint(isolated_client):
     config["providers"]["openai"]["binary"] = "other"
     assert client.put("/api/config", headers={"host": host}, json=config).status_code == 403
     assert client.get("/api/config", headers={"host": host.upper()}).status_code == 200
+    protocols = ["studio", client.app.state.test_module.STUDIO_TOKEN]
     for headers in [
         {"host": "evil.example", "origin": origin},
         {"host": host},
         {"host": host, "origin": "null"},
     ]:
-        with pytest.raises(WebSocketDisconnect), client.websocket_connect("/ws", headers=headers):
+        with (
+            pytest.raises(WebSocketDisconnect),
+            client.websocket_connect("/ws", headers=headers, subprotocols=protocols),
+        ):
             pass
-    with client.websocket_connect("/ws", headers={"host": host, "origin": origin}) as ws:
+    with client.websocket_connect(
+        "/ws", headers={"host": host, "origin": origin}, subprotocols=protocols
+    ) as ws:
+        assert ws.accepted_subprotocol == "studio"
         assert ws.receive_json()["type"] == "hello"
 
 
@@ -466,3 +475,45 @@ def test_merge_api_pins_branch_and_squashes(isolated_client, tmp_path):
     assert client.post(url + "/merge?squash=true").status_code == 200
     assert (repo / "result").read_text() == "ready"
     assert sha not in git("rev-list", "HEAD").splitlines()
+
+
+def test_private_launch_link_and_quota(isolated_client, monkeypatch):
+    from unittest.mock import AsyncMock
+    from starlette.websockets import WebSocketDisconnect
+
+    module = isolated_client.app.state.test_module
+    host = "127.0.0.1:8765"
+    headers = {"host": host, "origin": "http://" + host}
+    unauthenticated = TestClient(module.app, headers={"host": host})
+    dashboard = unauthenticated.get("/")
+    assert dashboard.status_code == 200
+    assert dashboard.headers["content-security-policy"] == "frame-ancestors 'none'"
+    assert dashboard.headers["x-frame-options"] == "DENY"
+    assert module.STUDIO_TOKEN not in dashboard.text
+    probe = AsyncMock(return_value={})
+    monkeypatch.setattr(module.quota_monitor, "get_all", probe)
+    for method, path in [
+        ("GET", "/api/config"),
+        ("POST", "/api/runs"),
+        ("GET", "/api/quota?force=true"),
+        ("POST", "/api/quota?force=true"),
+        ("PUT", "/api/config"),
+        ("POST", "/api/runs/r/verify"),
+    ]:
+        assert unauthenticated.request(method, path).status_code == 401
+        assert (
+            unauthenticated.request(
+                method, path, headers={**headers, "X-Studio-Token": "wrong"}
+            ).status_code
+            == 401
+        )
+    for protocols in ([], ["studio"], ["studio", "wrong"]):
+        with (
+            pytest.raises(WebSocketDisconnect),
+            unauthenticated.websocket_connect("/ws", headers=headers, subprotocols=protocols),
+        ):
+            pass
+    assert isolated_client.get("/api/quota?force=true", headers=headers).json() == {}
+    probe.assert_not_awaited()
+    assert isolated_client.post("/api/quota?force=true", headers=headers).status_code == 200
+    probe.assert_awaited_once_with(force=True)

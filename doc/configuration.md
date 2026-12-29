@@ -72,7 +72,7 @@ Both provider blocks accept `binary`, `min_version`, `transport`, `keep_session_
 | `antigravity` | `agy` | 1.5.28 | `stream-json` | Choose a model and one of its catalog efforts. `default` omits the effort flag for models that expose only that option. |
 | `openai` | `codex` | 0.177.4 | `exec-json` | Only `gpt-6.3-astra` with `low`, `medium`, `high`, `xhigh` or `max`. |
 
-Keep Antigravity's `enable_sandbox: true` and required `enforce_no_overage_credits: true`. Warm Antigravity sessions can serve repair turns with the same settings. Codex launches a process per turn and resumes by thread ID even with the warm setting enabled.
+Antigravity requires both `enable_sandbox: true` and `enforce_no_overage_credits: true`. Warm Antigravity sessions can serve repair turns with the same settings. Codex launches a process per turn and resumes by thread ID even with the warm setting enabled.
 
 On startup and health recheck, Studio runs `agy models`, separates model names from effort suffixes and caches discovered combinations in `data/agy-models.json`. The health response lists `provider_models` and `model_catalog`. Cached and built-in entries help restore pins offline. Confirm current availability with the provider before live use.
 
@@ -91,9 +91,9 @@ Use a project runner when the built-in commands would select the wrong interpret
 1. Replace the paths with your own. Use an absolute executable and 1–64 nonempty printable strings in total. The JSON-encoded list must fit in 4,096 characters. Studio runs these arguments directly without shell expansion. It ignores runner files in the project and worktree.
 2. Ask the planner to use `studio-test` for verification. This alias is available only for an exact project match. The built-in commands remain available. A dry run uses synthetic checks.
 3. At approval, inspect the expanded argument list. Studio binds approval to that list and checks the mapping again before each host invocation. Changing or removing the mapping invalidates that command. Replan and approve again.
-4. Inspect **Verification**. The command runs in the peer worktree with the same timeout and repair budget as built-in checks. A nonzero result can trigger another attempt at the next configured effort.
+4. Inspect **Verification**. Each approved command runs in a clean, temporary checkout of the reviewed commit with the same timeout and repair budget as built-in checks. A nonzero result can trigger another attempt at the next configured effort.
 
-The Python example selects the existing environment's interpreter without activating it or installing packages. Make sure imports and editable installs actually exercise the peer checkout. Use tools you control. Approval covers argument text, not the contents of executables or test scripts. Host commands can run arbitrary project code. Never put credentials in arguments, which appear in history and output.
+The Python example selects the existing environment's interpreter without activating it or installing packages. Make sure imports and editable installs actually exercise the temporary checkout. Use tools you control. Approval covers argument text, not the contents of executables or test scripts. Host commands can run arbitrary project code. Never put credentials in arguments, which appear in history and output.
 
 ## Policy
 

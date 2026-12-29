@@ -79,38 +79,27 @@ def classify_agy_stderr_error(
 
 
 def build_agy_settings(worktree_path: str, sandbox: str, enable_sandbox: bool) -> dict[str, Any]:
+    if not enable_sandbox:
+        raise ValueError("Antigravity requires terminal sandboxing")
     abs_wt = str(pathlib.Path(worktree_path).resolve())
     if sandbox == "read-only":
         return {
             "agentMode": "",
             "toolPermission": "request-review",
-            "permissions": {
-                "allow": [
-                    "command(git status)",
-                    "command(git diff)",
-                    "command(git log)",
-                    "command(git show)",
-                ]
-            },
+            "enableTerminalSandbox": True,
+            "permissions": {"allow": [], "deny": ["command(*)", "write_file(*)", "mcp(*)"]},
             "trustedWorkspaces": [abs_wt],
             "useG1Credits": False,
         }
 
     return {
-        "agentMode": "auto",
-        "enableTerminalSandbox": enable_sandbox,
-        "toolPermission": "proceed-in-sandbox" if enable_sandbox else "always-proceed",
+        "agentMode": "",
+        "enableTerminalSandbox": True,
+        "toolPermission": "proceed-in-sandbox",
         "trustedWorkspaces": [abs_wt],
         "useG1Credits": False,
         "permissions": {
-            "allow": [
-                "command(pytest)",
-                "command(python)",
-                "command(python3)",
-                "command(npm test)",
-                "command(git diff)",
-                "command(git status)",
-            ],
+            "allow": [],
             "deny": [
                 "command(git push)",
                 "command(git stash)",
@@ -192,8 +181,7 @@ class AgyResidentWorker:
         ]
         if self.schema_path:
             cmd.extend(["--json-schema", str(self.schema_path.resolve())])
-        if self.enable_sandbox and self.sandbox == "workspace-write":
-            cmd.append("--sandbox")
+        cmd.append("--sandbox")
         if self.conversation_id:
             cmd.extend(["--conversation", self.conversation_id])
 
@@ -451,7 +439,7 @@ class AntigravityAdapter:
             model,
             effort,
             "read-only",
-            False,
+            self.cfg.providers.antigravity.enable_sandbox,
             worktree_path,
             str(self.log_dir / f"agy-plan-{run_id}.log"),
             resume_conversation_id,

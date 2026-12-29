@@ -61,7 +61,7 @@ Use exact repository-relative paths in `target_files`. Studio checks pending tra
 
 Read the goal, role, model, effort, permissions, dependencies and test command for each task. Inspect the `plan_generated` event for full details. You may change a task's effort to a supported setting before approval. Cancel and relaunch with a revised goal if the plan is unsuitable.
 
-**Approve & Execute Plan** asks about each live host command, including repeated commands. Even if you disable general approval, a live plan containing any command requires approval. Your decision covers retries for that step.
+**Approve & Execute Plan** asks about each live host command, including repeated commands. Even if you disable general approval, a live plan containing any command requires approval. Plan approval lets the worker start. After the edits, Studio checkpoints the work and enters `AWAITING_VERIFICATION`. Select **Review diff to verify**, read the changes and warnings, then select **Run verification once** at the end of the diff or **Cancel**. Every retry requires a new decision.
 
 | Allowed value of `verify_cmd` | Effect |
 | --- | --- |
@@ -71,9 +71,9 @@ Read the goal, role, model, effort, permissions, dependencies and test command f
 | `cargo test` | Run the Rust tests. |
 | `studio-test` | Use the [trusted runner](configuration.md#trusted-project-runners) for the original repository. Inspect the expanded arguments at approval. |
 
-These fixed commands execute **on the host** in the run worktree with a 300-second timeout. Even read-only workers can have a host command. Test scripts and plugins can read local data, use the network or modify files. Only approve commands for trusted projects. Agent tools inside a worker are governed separately by its CLI permissions.
+These fixed commands execute **on the host** in a temporary detached checkout of the reviewed commit with a 300-second timeout. Ignored files and local dependencies from the task worktree are absent. Studio passes only the command search path, language and time zone settings, system root where present and the required auto-update flag. Even read-only workers can have a host command. Test scripts and plugins can read local data, use the network or modify files. Only approve commands for trusted projects. Agent tools inside a worker are governed separately by its CLI permissions.
 
-Before host verification, Studio checks the diff for removed or empty test files and some newly added skip markers. Inspect changes to assertions and test configuration yourself. A failed check can trigger a repair with the previous output and a higher allowed effort. See [retry policy](configuration.md#policy).
+Studio flags changed test paths, common test configuration files and Git attribute files for review. Before host verification, Studio also checks the diff for removed or empty test files and some newly added skip markers. Inspect changes to assertions and test configuration yourself. A failed check can trigger a repair with the previous output and a higher allowed effort. See [retry policy](configuration.md#policy).
 
 ## Monitor the work
 

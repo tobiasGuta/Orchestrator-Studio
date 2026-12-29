@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import secrets
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +29,7 @@ from .db import StateDB
 from .engine import OrchestratorEngine
 from .proc import capture
 from .quota import QuotaMonitor
-from .worktree import get_unified_diff, merge_worktree_to_main
+from .worktree import bind_peer, get_unified_diff, merge_worktree_to_main
 
 
 class WebSocketHub:
@@ -37,7 +38,7 @@ class WebSocketHub:
         self._lock = asyncio.Lock()
 
     async def connect(self, ws: WebSocket) -> None:
-        await ws.accept()
+        await ws.accept(subprotocol="studio")
         async with self._lock:
             self._clients.add(ws)
 
@@ -56,6 +57,13 @@ class WebSocketHub:
                 stale.append(ws)
         for ws in stale:
             await self.disconnect(ws)
+
+
+STUDIO_TOKEN = secrets.token_urlsafe(32)
+
+
+def valid_token(value: str) -> bool:
+    return value.isascii() and secrets.compare_digest(value, STUDIO_TOKEN)
 
 
 config_lock = asyncio.Lock()
@@ -104,6 +112,9 @@ async def lifespan(_app: FastAPI):
     )
     boot_recovery = await engine.recover_on_boot()
     engine.start_background_loops()
+    print(
+        f"[orch] Private launch link: http://127.0.0.1:{cfg.server.port}/#token={STUDIO_TOKEN}", flush=True
+    )
     try:
         yield
     finally:
@@ -133,10 +144,22 @@ def allowed_headers(headers, *, websocket=False):
 async def validate_loopback_host_and_origin(request: Request, call_next):
     if not allowed_headers(request.headers):
         return JSONResponse(status_code=403, content={"detail": "Disallowed Host or Origin"})
+    path = request.scope["path"]
+    if path == "/api" or path.startswith("/api/"):
+        tokens = request.headers.getlist("x-studio-token")
+        if len(tokens) != 1 or not valid_token(tokens[0]):
+            return JSONResponse(
+                status_code=401, content={"detail": "Open the private link printed by Studio."}
+            )
     response = await call_next(request)
+    response.headers["Content-Security-Policy"] = "frame-ancestors 'none'"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
     # Revalidate local dashboard assets after upgrades, retaining ETag-based 304s.
     if request.url.path == "/" or request.url.path.startswith("/assets/"):
         response.headers["Cache-Control"] = "no-cache"
+    else:
+        response.headers["Cache-Control"] = "no-store"
     return response
 
 
@@ -249,6 +272,11 @@ async def update_config(new_cfg: OrchestratorConfig):
 
 
 @app.get("/api/quota")
+async def cached_quota():
+    return quota_monitor.cached_reports()
+
+
+@app.post("/api/quota")
 async def get_quota(force: bool = False):
     quotas = await quota_monitor.get_all(force=force)
     for prov, rep in quotas.items():
@@ -342,6 +370,24 @@ async def approve_run(run_id: str, req: ApproveRunRequest):
         raise HTTPException(status_code=404, detail="Run not found")
 
 
+class VerificationApproval(BaseModel):
+    request_id: str
+    step_id: str
+    command: str
+    sha: str
+
+
+@app.post("/api/runs/{run_id}/verify")
+async def approve_verification(run_id: str, req: VerificationApproval):
+    try:
+        await engine.approve_verification(run_id, req.model_dump())
+        return {"ok": True}
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except KeyError:
+        raise HTTPException(404, "Run not found")
+
+
 @app.post("/api/runs/{run_id}/resume")
 async def resume_run(run_id: str):
     try:
@@ -396,11 +442,16 @@ async def get_run_diff(run_id: str):
     base = run.get("base_sha")
     if not wt or not base:
         return {"stat": "", "diff": ""}
-    stat, diff = await get_unified_diff(wt, base)
+    try:
+        await bind_peer(run["repo_path"], wt)
+        approval = run.get("verification")
+        stat, diff = await get_unified_diff(wt, base, approval["sha"] if approval else None)
+    except (OSError, RuntimeError) as exc:
+        raise HTTPException(409, str(exc)) from exc
     warnings = db.file_warnings(run_id)
     if warnings:
         stat = "\n".join(item["message"] for item in warnings) + "\n" + stat
-    return {"stat": stat, "diff": diff, "warnings": warnings}
+    return {"stat": stat, "diff": diff, "warnings": warnings, "verification": approval}
 
 
 @app.post("/api/runs/{run_id}/merge")
@@ -420,6 +471,7 @@ async def merge_run(run_id: str, squash: bool = False):
             run["worktree_path"],
             run.get("wip_commit_sha"),
             base_branch=run["base_branch"] or "",
+            base_sha=run["base_sha"] or "HEAD",
             squash=squash,
         )
     except (OSError, RuntimeError, TypeError) as exc:
@@ -432,7 +484,13 @@ async def merge_run(run_id: str, squash: bool = False):
 
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket):
-    if not allowed_headers(ws.headers, websocket=True):
+    protocols = ws.scope["subprotocols"]
+    if not (
+        allowed_headers(ws.headers, websocket=True)
+        and len(protocols) == 2
+        and protocols[0] == "studio"
+        and valid_token(protocols[1])
+    ):
         await ws.close(code=1008)
         return
     await ws_hub.connect(ws)

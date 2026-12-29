@@ -17,5 +17,5 @@ fi
 echo "[orch] Running environment preflight..."
 python verify_env.py || echo "[orch] Preflight reported warnings (you can still launch UI / dry-run mode)."
 
-echo "[orch] Starting Orchestrator Studio on http://127.0.0.1:8765"
-exec uvicorn backend.main:app --host 127.0.0.1 --port 8765
+echo "[orch] Starting Orchestrator Studio (open the private link printed below)"
+exec uvicorn backend.main:app --host 127.0.0.1 --port 8765 --no-proxy-headers

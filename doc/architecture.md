@@ -31,7 +31,7 @@ flowchart TD
 5. The approval transaction saves effort overrides and a per-step command map in the `plan_approved` event. The engine checks the recorded command before live dispatch and again before running it. The run advances automatically only when no approval is needed.
 6. The scheduler selects tasks whose dependencies have all succeeded. It can dispatch one ready read-only task per provider concurrently when neither runs a host command. Writes and host checks execute exclusively within the run. A per-run lock serializes Git checkpoints.
 7. Each step checks quota, restores its explicit session if available, adds bounded excerpts from successful read-only dependencies, dispatches the pinned worker and records usage. Successful work passes through the verification gate. Failures can trigger a bounded repair, overload delay, quota pause or terminal error. The engine broadcasts state and records events.
-8. After a successful task or quota pause, a dirty worktree is staged with `git add -A` and committed with a local Orchestrator WIP identity and `--no-verify`. A clean tree reuses HEAD. Keep secrets and generated files out of the worktree. The recorded `wip_commit_sha` can identify either a partial or a completed checkpoint.
+8. Before requesting host verification, on successful tasks without commands and on quota pauses, a dirty worktree is staged with `git add -A` and committed with a local Orchestrator WIP identity and `--no-verify`. A clean tree reuses HEAD. Keep secrets and generated files out of the worktree. The recorded `wip_commit_sha` can identify either a partial or a completed checkpoint.
 9. The operator inspects results and requests a merge separately. See [merge behavior](runs.md#decide-whether-to-merge) and [additional acceptance rules](preview.md).
 
 ## Run and step states
@@ -40,7 +40,7 @@ Run status summarizes the graph. The database validates transitions for each liv
 
 | Level | Normal progression | Exceptions |
 | --- | --- | --- |
-| Run | `QUEUED → PLANNING → AWAITING_APPROVAL → RUNNING → SUCCEEDED` | Approval can be skipped. Runs can pause in `PAUSED_QUOTA`, return as `RECOVERED` after restart or end in `FAILED`. |
+| Run | `QUEUED → PLANNING → AWAITING_APPROVAL → RUNNING → SUCCEEDED` | Approval can be skipped. Runs can pause in `AWAITING_VERIFICATION` for one-time command approval or in `PAUSED_QUOTA`, return as `RECOVERED` after restart or end in `FAILED`. |
 | Worker step | `AWAITING_APPROVAL → QUEUED → PREFLIGHT → RUNNING → VERIFICATION_GATE → SUCCEEDED` | Steps can start queued. `OVERLOAD_BACKOFF`, `PAUSED_QUOTA` and `CRASH_RECOVERY` can return to preflight. Repairs re-enter preflight. `FAILED` is terminal. |
 
 Planning can pause before any worker tasks exist. The scheduler holds pending work on a paused provider in that run. Once nothing else is ready, a remaining pause takes precedence over a failure in the aggregate status. A failed dependency does not authorize downstream tasks.
@@ -51,7 +51,7 @@ The [common adapter types](../backend/adapters/base.py) describe worker outcomes
 
 ### Antigravity
 
-[antigravity.py](../backend/adapters/antigravity.py) uses resident `--input-format stream-json --output-format stream-json` workers. The command includes `--model`, the applicable `--effort`, `--add-dir` for the worktree, `--disable-slash-commands`, scoped `--settings` and a log file. Structured planning adds `--json-schema`. Read-only settings restrict tool permissions. Headless planning avoids `--mode plan`.
+[antigravity.py](../backend/adapters/antigravity.py) uses resident `--input-format stream-json --output-format stream-json` workers. The command includes `--model`, the applicable `--effort`, `--add-dir` for the worktree, `--disable-slash-commands`, scoped `--settings` and a log file. Structured planning adds `--json-schema`. Every role passes `--sandbox`. Studio supplies no command allowlist. Read-only roles deny command, file write and MCP actions, and reviewers receive a bounded diff excerpt. Headless planning avoids `--mode plan`.
 
 A worker can stay resident for another turn at the same run, step, model, effort and sandbox. A replacement resumes via `--conversation <uuid>`. Never use implicit continuation. A successful step requires a successful result, nonempty response or structured output, no timeout or denied actions and a confirmed zero exit. Exit 3 with `AGY_ERROR:` containing `RESOURCE_EXHAUSTED` takes the quota path even if marked retryable.
 
@@ -67,6 +67,12 @@ The adapter checks exit status and turn completion. It parses the final agent me
 
 - Antigravity runs `agy usage --json` without `--print-timeout`. The reader accepts the first complete JSON object and reaps the subprocess asynchronously. It selects the Gemini pool or the Claude and GPT pool by model slug. A Unix epoch reset sentinel means unknown.
 - Codex uses `codex app-server --listen stdio://`. The client sends `initialize`, waits for the response, sends `initialized` and calls `account/rateLimits/read`. It omits the JSON-RPC version member and keeps stdin open until the response. `windowDurationMins` identifies five hours (300) and weekly (10080), independently of primary or secondary ordering.
+
+## Git and verification
+
+Studio resolves peer Git metadata from the original checkout’s worktree records. Studio disables hooks and filesystem monitors for its Git commands, including merges. It skips submodule inspection, rejects nested Git repositories before staging, blocks changed submodule references and requests text diffs without external diff or text conversion drivers. Use trusted original checkouts and Git configuration. Projects requiring hooks, custom filters or initialized submodules need separate review.
+
+The engine checkpoints changes before a host command. A one-time request binds the reviewed commit, step and command. The engine checks the worktree before running and again before marking the step successful. Verification uses a disposable detached checkout and an allowlisted environment. Host filesystem and network access still apply. A restart invalidates the pending request.
 
 ## Process boundaries
 

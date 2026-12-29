@@ -336,6 +336,9 @@ class QuotaMonitor:
                 self._cache.pop(provider, None)
             return report
 
+    def cached_reports(self) -> dict[str, dict[str, Any]]:
+        return {provider: report.to_dict() for provider, report in self._cache.items()}
+
     async def get_all(self, force: bool = False) -> dict[str, dict[str, Any]]:
         agy_rep, oai_rep = await asyncio.gather(
             self.get_quota("antigravity", force=force),

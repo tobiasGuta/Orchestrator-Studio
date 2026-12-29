@@ -17,9 +17,9 @@ python -m pip install -r requirements.txt
 python -m uvicorn backend.main:app --host 127.0.0.1 --port 8765 --no-proxy-headers
 ```
 
-Open [http://127.0.0.1:8765](http://127.0.0.1:8765). Stop the server with Ctrl+C when runs are idle. Reactivate the environment in each new shell. The bundled [run.sh](../run.sh) automates environment creation, package installation, preflight and startup. It continues after a preflight warning so you can simulate runs. The baseline launcher fixes the address at `127.0.0.1:8765`. For a checkout with a configurable launcher, check [the binding instructions](preview.md#startup-and-upgrades) first.
+Open the **private launch link** printed in the terminal. Its token changes on restart. The dashboard removes the fragment and keeps the token in that tab’s session storage. Reopen the link in a new tab or after restarting. Keep the link and terminal logs private. Stop the server with Ctrl+C when runs are idle. Reactivate the environment in each new shell. The bundled [run.sh](../run.sh) automates environment creation, package installation, preflight and startup. It continues after a preflight warning so you can simulate runs. The baseline launcher fixes the address at `127.0.0.1:8765`. For a checkout with a configurable launcher, check [the binding instructions](preview.md#startup-and-upgrades) first.
 
-Keep the listener local. Studio can list directories, read run data, launch processes and merge Git changes. Host and Origin validation filters browser requests. Other local programs can still call the API. Avoid public port forwarding, shared hosts, automatic reload and multiple Uvicorn workers.
+Keep the listener local. Studio can list directories, read run data, launch processes and merge Git changes. Studio checks Host and Origin and requires a launch token for the API and WebSocket. Anyone with that token and local access can act as the operator. Avoid public port forwarding, shared hosts, automatic reload and multiple Uvicorn workers.
 
 ## Prepare live providers
 
@@ -60,6 +60,10 @@ Add `--json` for machine-readable results. The verifier reports Git, CLI version
 
 Inspect the quota section separately. A successful readiness check does not guarantee available quota. Check both the five-hour and weekly windows for the roles you selected. A missing model or unreadable quota can still block a turn. In the dashboard, **Refresh quotas** requests fresh reports. See [quota pauses](operations.md#quota-pauses).
 
+## Check read-only Antigravity permissions
+
+For an optional live check, use a disposable repository and a read-only Antigravity role. Ask it to inspect a file using built-in tools. Then ask it to use a terminal command to write a harmless marker inside that disposable worktree. Confirm the command is refused and no marker appears. A denied action can end the step. This check consumes subscription quota. If a write succeeds, stop live runs and review the local CLI settings.
+
 ## Prepare the target project
 
 Use a trusted checkout. In its root, run
@@ -73,4 +77,4 @@ git worktree list
 
 Copy the absolute path from the first command. The server needs permission to create a branch and a sibling `.orch-worktrees/` directory. A live run starts from committed `HEAD`. Commit any inputs that the agents need before launching. Local edits, ignored files and installed project dependencies in the original checkout are generally absent from the peer worktree.
 
-Check that the Studio process can find the test tools for the target project. A test runs with the server's environment and the peer worktree as its working directory. Studio does not automatically install project dependencies or activate the target project's virtual environment. To select an installed toolchain, configure a [trusted project runner](configuration.md#trusted-project-runners). If the environment is unsuitable, ask for `verify_cmd: null` and perform the check separately before deciding whether to merge.
+Check that the Studio process can find the test tools for the target project. Tests use a limited environment and a fresh temporary checkout of the reviewed commit. Studio does not automatically install project dependencies or activate the target project's virtual environment. To select an installed toolchain, configure a [trusted project runner](configuration.md#trusted-project-runners). If the environment is unsuitable, ask for `verify_cmd: null` and perform the check separately before deciding whether to merge.

@@ -19,7 +19,7 @@ An overload is handled separately. `OVERLOAD_BACKOFF` retries after 5, 10 and 20
 
 ## Restart and recovery
 
-Stop when idle if possible. After an unexpected exit, restart **one** server from the same Studio directory and account. Check `boot_recovery` in [health](http://127.0.0.1:8765/api/health). Startup inspects interrupted queued, planning and running work. It attempts to stop identifiable orphan workers, reconcile Git state and checkpoint pending edits. An interrupted attempt can appear as `attempt_interrupted`.
+Stop when idle if possible. After an unexpected exit, restart **one** server from the same Studio directory and account. Check `boot_recovery` with the [authenticated health request](api.md#exercise-the-api). Startup inspects interrupted queued, planning and running work, including runs waiting for verification. A restart invalidates any pending verification request. Resume the recovered task and review its next checkpoint. It attempts to stop identifiable orphan workers, reconcile Git state and checkpoint pending edits. An interrupted attempt can appear as `attempt_interrupted`.
 
 | Status | Operator action |
 | --- | --- |
@@ -40,7 +40,7 @@ Compare the recorded branch and checkpoint with Git before resuming. The baselin
 | Quota unknown despite a ready preflight | Check the probe results separately, CLI logins and model pool. Recheck health after installing a CLI. |
 | Live plan fails before approval | Check for a committed HEAD, write access to the parent directory and a valid model. Inspect schema, worker IDs, task dependencies and commands. |
 | A read-only goal produced no patch | Check the selected profile, planned worker sandbox and review output. A review can succeed with no edits. |
-| Tests fail only in Studio | Check the peer worktree, server PATH, ignored fixtures and project dependencies. Look for a removed test, skip marker, timeout or loop guard in Verification. |
+| Tests fail only in Studio | Check the reviewed commit, server PATH and project dependencies. Ignored fixtures are absent from the temporary checkout. Look for a removed test, skip marker, timeout or loop guard in Verification. |
 | Empty output or denied actions | Inspect the worker error and role permissions. An empty result can fail even after an exit code of zero. Replan if the requested task needs a different role. |
 | Missing or changed worktree | Use `git worktree list --porcelain` from the original repository and compare the recorded path, branch and HEAD. Preserve unexpected work before attempting repairs. |
 | Merge fails | Check both checkouts, checkpoint SHA, the launch branch, Git identity and any pending conflict. A failed squash commit can leave staged changes. In preview builds, refresh [merge blockers](preview.md#decide-what-to-do-after-a-run). |

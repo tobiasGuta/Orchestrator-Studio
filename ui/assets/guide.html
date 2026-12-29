@@ -109,8 +109,8 @@
         For a review-only profile, leave out Implementation. For Antigravity only, select Antigravity for all
         three roles and pick available models. For a mixed team, try an Antigravity planner with Codex
         workers. Check every selected role before launch. Independent read-only workers from different
-        providers can run in parallel when neither runs a host test, while workspace-write tasks and host test
-        commands run one at a time on the shared Git worktree.
+        providers can run in parallel when neither runs a host test. Writers share the task worktree and run one
+        at a time. Host tests run in temporary checkouts of reviewed commits.
       </p>
       <h3>Keep profiles independent</h3>
       <p>
@@ -285,7 +285,7 @@
       </p>
       <p class="guideWarning">
         <b>Only approve trusted projects.</b> Approved verification commands run repository code on your
-        computer outside the agent sandbox. Approval includes retries. A read-only agent can still have a
+        computer outside the agent sandbox. Select <b>Review diff to verify</b> and review the changes before choosing <b>Run verification once</b>. Each retry needs approval. A read-only agent can still have a
         separate host verification step.
       </p>
       <p>

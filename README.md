@@ -15,7 +15,7 @@ python -m pip install -r requirements.txt
 python -m uvicorn backend.main:app --host 127.0.0.1 --port 8765 --no-proxy-headers
 ```
 
-1. Open [Studio](http://127.0.0.1:8765). Leave **Dry run** and **Require approval** checked.
+1. Open the private link printed in your terminal. It changes each time Studio starts. Leave **Dry run** and **Require approval** checked.
 2. Choose **Coding** and enter a goal such as “Add a regression test for empty input, fix the parser, then review the diff.”
 3. Select **Launch run**. Inspect the graph and choose **Approve & Execute Plan**.
 4. Open **Run monitor** and check **Timeline**, **Verification** and **Diff**. The run should reach `SUCCEEDED`.
@@ -26,7 +26,7 @@ Dry runs store history and simulate agent work, usage and changes. They don't st
 
 Follow the [setup and subscription checks](doc/setup.md) first. In the baseline configuration, **Default** is read-only and **Coding** pairs an Antigravity planner with a Codex writer and a read-only Codex reviewer. Check **Team overview** for the actual permissions in your saved profiles. Use an absolute path to a trusted Git checkout with at least one commit. Live planning uses quota before you approve the plan.
 
-**Keep Studio on `127.0.0.1`.** Approved verification commands run repository code on your machine, outside the agent sandbox. Check the command output, reviewer findings and actual Git diff before merging. Studio checks the original branch before merging. Choose **Merge Branch** to retain checkpoints or **Squash Merge** to make one local commit. See [file warnings and merge checks](doc/runs.md#decide-whether-to-merge).
+**Keep Studio on `127.0.0.1`.** For each live command, open **Review diff to verify**, inspect the checkpoint and select **Run verification once** only if you trust the code. Verification runs repository code on your machine, outside the agent sandbox. Check the command output, reviewer findings and actual Git diff before merging. Studio checks the original branch before merging. Choose **Merge Branch** to retain checkpoints or **Squash Merge** to make one local commit. See [file warnings and merge checks](doc/runs.md#decide-whether-to-merge).
 
 ## Documentation
 
