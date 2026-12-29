@@ -290,6 +290,12 @@ class StateDB:
                         profile.get("roles", {}).get(step["role"], {}).get("name") or step["role"]
                     )
             run["sessions"] = self.list_worker_sessions(run_id)
+            if run.get("status") in {"AWAITING_VERIFICATION", "SUCCEEDED"}:
+                run["review_warnings"] = [
+                    warning["message"]
+                    for warning in self.file_warnings(run_id)
+                    if warning.get("review_truncated")
+                ]
             if run.get("status") == "AWAITING_VERIFICATION":
                 request = conn.execute(
                     "SELECT payload_json FROM events WHERE run_id=? AND kind='verification_requested' "

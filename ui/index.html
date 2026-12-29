@@ -1049,7 +1049,8 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
         if (!state.activeRun) return;
         try {
           const run = state.activeRun;
-          if (!run.simulate && !confirm(`${squash ? "Squash" : "Merge"} ${run.branch_name} into ${run.base_branch || "(unrecorded branch)"}? Review the Diff warnings first.`)) return;
+          const warnings = (run.review_warnings || []).map((message) => message + "\n").join("");
+          if (!run.simulate && !confirm(`${warnings}${squash ? "Squash" : "Merge"} ${run.branch_name} into ${run.base_branch || "(unrecorded branch)"}? Review the Diff warnings first.`)) return;
           const res = await api(`/api/runs/${run.id}/merge?squash=${squash}`, { method: "POST" });
           alert(res.message);
         } catch (e) {
@@ -1082,6 +1083,7 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
         $("activeRunActions").innerHTML = actions.join("");
 
         $("activeRunMeta").innerHTML = `
+        ${(r.review_warnings || []).map((message) => `<span class="pause-banner" role="alert">${esc(message)}</span>`).join("")}
         <span class="pill ${statusPillClass(r.status)}">${esc(r.status)}</span>
         ${r.simulate ? '<span class="pill">DRY-RUN</span>' : ""}
         ${r.profile_name ? `<span class="pill">${esc(r.profile_name)}</span>` : ""}
@@ -1631,6 +1633,13 @@ ${s.verify_output}`
           renderTimeline();
       }, 1000);
 
+      function visibleDiffText(text) {
+        // Reveal format controls, including bidi overrides, joiners and variation selectors.
+        return text.replace(/[\p{Bidi_Control}\p{Default_Ignorable_Code_Point}\p{Cf}]/gu, (ch) =>
+          `[U+${ch.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}]`
+        );
+      }
+
       function splitDiff(diff) {
         const languages = {
           py: "python",
@@ -1674,7 +1683,7 @@ ${s.verify_output}`
           removed = [];
           added = [];
         }
-        for (const line of diff.split("\n")) {
+        for (const line of visibleDiffText(diff).split("\n")) {
           const match = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
           if (match) {
             flush();
@@ -1710,11 +1719,17 @@ ${s.verify_output}`
         box.textContent = "Loading diff…";
         const data = await api("/api/runs/" + runId + "/diff");
         if (runId !== state.activeRunId || request !== diffRequest) return;
-        box.innerHTML = `<div class="diffStat">${esc(data.stat || "No changes yet.")}</div>`;
-        if (data.diff?.length > 750000) {
-          box.append(document.createTextNode(data.diff));
-        } else if (data.diff) {
-          box.innerHTML += `<div class="split"><b>Before</b><b>After</b>${splitDiff(data.diff)}</div>`;
+        const stat = visibleDiffText(data.stat || "");
+        const diff = visibleDiffText(data.diff || "");
+        const warning = stat !== (data.stat || "") || diff !== (data.diff || "")
+          ? "Warning: bidirectional or invisible Unicode characters are shown as [U+XXXX] markers."
+          : "";
+        box.innerHTML = (warning ? `<div class="pause-banner" role="alert">${esc(warning)}</div>` : "")
+          + `<div class="diffStat">${esc(stat || "No changes yet.")}</div>`;
+        if (diff.length > 750000) {
+          box.append(document.createTextNode(diff));
+        } else if (diff) {
+          box.innerHTML += `<div class="split"><b>Before</b><b>After</b>${splitDiff(diff)}</div>`;
         }
         const approval = data.verification;
         if (!approval) return;
@@ -1726,7 +1741,10 @@ ${s.verify_output}`
         button.textContent = "Run verification once";
         button.onclick = async () => {
           if (request !== diffRequest || state.activeRunId !== runId) return;
-          if (!confirm(`Run ${approval.command} once at ${approval.sha.slice(0, 12)}? This runs code outside the worker sandbox with access to your files and network. Approve only if you trust the code.`)) return;
+          const notices = (data.warnings || []).filter((w) => w.review_truncated).map((w) => w.message);
+          if (warning) notices.push(warning);
+          const prefix = notices.length ? notices.join("\n") + "\n" : "";
+          if (!confirm(`${prefix}Run ${approval.command} once at ${approval.sha.slice(0, 12)}? This runs code outside the worker sandbox with access to your files and network. Approve only if you trust the code.`)) return;
           button.disabled = true;
           try {
             await api(`/api/runs/${runId}/verify`, { method: "POST", body: JSON.stringify(approval) });

@@ -1068,3 +1068,146 @@ def test_staged_submodule_cannot_disappear_from_review(repo):
             await worktree.get_unified_diff(peer.worktree_path, peer.base_sha)
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("exit_code", [126, 127])
+def test_verification_setup_error_stops_without_repair(orch, repo, monkeypatch, tmp_path, exit_code):
+    from pathlib import Path
+    from backend import runners
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("GOCACHE", str(tmp_path / "real-cache"))
+    registry = tmp_path / ".config/orchestrator-studio/runners.json"
+    registry.parent.mkdir(parents=True)
+    argv = [
+        sys.executable,
+        "-c",
+        "import os, pathlib, sys; assert 'HOME' not in os.environ; "
+        "cache = pathlib.Path(os.environ['GOCACHE']); assert cache.is_dir(); "
+        f"print('cache=', cache, sep=''); sys.exit({exit_code})",
+    ]
+    registry.write_text(json.dumps({str(repo): argv}))
+    plan = {"summary": "test", "tasks": [task(verify_cmd="studio-test")]}
+
+    async def run():
+        orch._run_live_worker = AsyncMock(
+            side_effect=[WorkerOutcome("SUCCESS", structured_output=plan), WorkerOutcome("SUCCESS")]
+        )
+        rid = (await orch.launch_run(str(repo), "verify"))["id"]
+        await orch._run_tasks[rid]
+        await orch.approve_run(rid, approved_commands=[runners.label(argv)])
+        await orch.approve_verification(rid, await wait_for_verification(orch, rid))
+        await asyncio.wait_for(orch._run_tasks[rid], 5)
+        result = orch.db.get_run(rid)
+        step = result["steps"][-1]
+        assert result["status"] == step["status"] == "FAILED"
+        assert "environment/setup error" in step["pause_reason"]
+        assert f"exit {exit_code}" in step["verify_output"]
+        cache = Path(step["verify_output"].splitlines()[-1].removeprefix("cache="))
+        assert cache.is_absolute() and cache != tmp_path / "real-cache" and not cache.exists()
+        assert step["attempt"] == 1 and step["effort"] == "low"
+        assert orch._run_live_worker.await_count == 2  # planner and one worker
+        assert "effort_escalated" not in {e["kind"] for e in orch.db.list_events(rid)}
+
+    asyncio.run(run())
+
+
+def test_git_refuses_edited_clean_filter_before_any_worktree_operation(repo, monkeypatch):
+    from pathlib import Path
+    from backend import worktree
+
+    (repo / "tools").mkdir()
+    (repo / "tools/clean.sh").write_text("cat\n")
+    (repo / ".gitattributes").write_text("*.txt filter=example\n")
+    (repo / "file.txt").write_text("original\n")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "base"], cwd=repo, check=True)
+
+    async def run():
+        peer = await worktree.create_peer_worktree(str(repo), "filters")
+        wt = Path(peer.worktree_path)
+        (wt / "tools/clean.sh").write_text("touch filter-ran\ncat\n")
+        (wt / "file.txt").write_text("changed\n")
+        subprocess.run(["git", "config", "filter.example.clean", "sh tools/clean.sh"], cwd=repo, check=True)
+        # A config-only override must not cause the preflight to miss repository settings.
+        monkeypatch.setenv("GIT_CONFIG", str(repo / "unrelated-config"))
+        for operation in (
+            lambda: worktree.current_branch(str(repo)),
+            lambda: worktree.get_porcelain_status(str(wt)),
+            lambda: worktree.get_unified_diff(str(wt), peer.base_sha),
+            lambda: worktree.worktree_fingerprint(str(wt)),
+            lambda: worktree.checkpoint_wip(str(wt), "blocked"),
+        ):
+            with pytest.raises(worktree.GitFilterError, match="filter.example.clean"):
+                await operation()
+        assert not (wt / "filter-ran").exists()
+        assert not (repo / "filter-ran").exists()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "key,command",
+    [
+        ("clean", "git-lfs clean -- %f"),
+        ("smudge", "git-lfs smudge -- %f"),
+        ("smudge", "git-lfs smudge --skip -- %f"),
+        ("process", "git-lfs filter-process"),
+        ("process", "git-lfs filter-process --skip"),
+    ],
+)
+def test_git_filter_allows_exact_lfs_only(repo, key, command):
+    from backend import worktree
+
+    def configure(value):
+        subprocess.run(["git", "config", "--add", f"filter.lfs.{key}", value], cwd=repo, check=True)
+
+    configure(command)
+    assert asyncio.run(worktree.current_branch(str(repo))) == "main"
+    configure(command + "\necho unexpected")
+    configure(command)
+    with pytest.raises(worktree.GitFilterError, match="standard git-lfs"):
+        asyncio.run(worktree.current_branch(str(repo)))
+
+
+def test_git_checks_branch_specific_filters_before_checkout(repo, tmp_path):
+    from backend import worktree
+
+    config = tmp_path / "conditional.config"
+    config.write_text('[filter "local"]\n  smudge = sh tools/smudge.sh\n')
+    subprocess.run(
+        ["git", "config", "includeIf.onbranch:orch/conditional.path", str(config)], cwd=repo, check=True
+    )
+    assert asyncio.run(worktree.current_branch(str(repo))) == "main"
+    with pytest.raises(worktree.GitFilterError, match="filter.local.smudge"):
+        asyncio.run(worktree.create_peer_worktree(str(repo), "conditional"))
+
+
+def test_truncated_diff_lists_every_path_and_warns_at_approval(orch, repo):
+    from pathlib import Path
+
+    async def run():
+        orch.cfg.roles["boilerplate"].sandbox = "read-only"
+        peer = await engine.create_peer_worktree(str(repo), "review")
+        wt = Path(peer.worktree_path)
+        names = ["a-long.txt", *[f"file-{n:02}.txt" for n in range(36)], "z-last.txt"]
+        for name in names:
+            (wt / name).write_text("x" * 33000 if name == names[0] else "later content")
+        await engine.checkpoint_wip(str(wt), "fixture")
+        orch.db.create_run("review", str(repo), "goal", False, True)
+        orch.db.update_run(
+            "review", worktree_path=str(wt), base_sha=peer.base_sha, status="AWAITING_APPROVAL"
+        )
+        orch._insert_plan_steps("review", [task(verify_cmd="pytest")], True)
+        orch.agy.execute_step = AsyncMock(return_value=WorkerOutcome("SUCCESS", response_text="checked"))
+        await orch.approve_run("review", approved_commands=["pytest"])
+        await wait_for_verification(orch, "review")
+        prompt = orch.agy.execute_step.await_args.kwargs["prompt"]
+        assert "diff was truncated" in prompt and json.dumps(names) in prompt
+        assert "later content" not in prompt
+        warning = orch.db.file_warnings("review")[-1]
+        assert warning["review_truncated"] and warning["count"] == len(names)
+        assert warning["message"] in orch.db.get_run("review")["review_warnings"]
+        await orch.cancel_run("review")
+
+    asyncio.run(run())

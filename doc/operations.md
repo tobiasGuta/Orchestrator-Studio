@@ -40,6 +40,8 @@ Compare the recorded branch and checkpoint with Git before resuming. The baselin
 | Quota unknown despite a ready preflight | Check the probe results separately, CLI logins and model pool. Recheck health after installing a CLI. |
 | Live plan fails before approval | Check for a committed HEAD, write access to the parent directory and a valid model. Inspect schema, worker IDs, task dependencies and commands. |
 | A read-only goal produced no patch | Check the selected profile, planned worker sandbox and review output. A review can succeed with no edits. |
+| Verification environment/setup error | Check the runner executable, permissions and dependencies on the server PATH. Fix the setup before relaunching. |
+| Unsupported Git filter | Review the named filter and its source in Git configuration. Studio refuses custom commands to preserve the expected file format. |
 | Tests fail only in Studio | Check the reviewed commit, server PATH and project dependencies. Ignored fixtures are absent from the temporary checkout. Look for a removed test, skip marker, timeout or loop guard in Verification. |
 | Empty output or denied actions | Inspect the worker error and role permissions. An empty result can fail even after an exit code of zero. Replan if the requested task needs a different role. |
 | Missing or changed worktree | Use `git worktree list --porcelain` from the original repository and compare the recorded path, branch and HEAD. Preserve unexpected work before attempting repairs. |

@@ -84,17 +84,25 @@ async def finish_worker(proc, stderr_task):
         await asyncio.gather(stderr_task, return_exceptions=True)
 
 
-async def capture(cmd, cwd=".", timeout=15, *, env_keys: tuple[str, ...] | None = None):
+async def capture(
+    cmd,
+    cwd=".",
+    timeout=15,
+    *,
+    env_keys: tuple[str, ...] | None = None,
+    env_overrides: dict[str, str] | None = None,
+):
     from .config import build_sanitized_env
 
     # No input is sent. Give the child EOF at launch so a fast exit cannot
     # race a write to an already closed stdin transport under uvloop.
-    env = build_sanitized_env()
+    env = build_sanitized_env(env_overrides)
+    if cmd[0] == "git":
+        # GIT_CONFIG redirects only "git config", not the operation it checks.
+        env.pop("GIT_CONFIG", None)
     if env_keys is not None:
         env = {key: env[key] for key in (*env_keys, "AGY_CLI_DISABLE_AUTO_UPDATE") if key in env}
-    proc = await spawn_cli_worker(
-        list(cmd), cwd, env, stdin=asyncio.subprocess.DEVNULL
-    )
+    proc = await spawn_cli_worker(list(cmd), cwd, env, stdin=asyncio.subprocess.DEVNULL)
     try:
         out, err = await asyncio.wait_for(proc.communicate(), timeout)
         return proc.returncode, out, err

@@ -71,9 +71,9 @@ Read the goal, role, model, effort, permissions, dependencies and test command f
 | `cargo test` | Run the Rust tests. |
 | `studio-test` | Use the [trusted runner](configuration.md#trusted-project-runners) for the original repository. Inspect the expanded arguments at approval. |
 
-These fixed commands execute **on the host** in a temporary detached checkout of the reviewed commit with a 300-second timeout. Ignored files and local dependencies from the task worktree are absent. Studio passes only the command search path, language and time zone settings, system root where present and the required auto-update flag. Even read-only workers can have a host command. Test scripts and plugins can read local data, use the network or modify files. Only approve commands for trusted projects. Agent tools inside a worker are governed separately by its CLI permissions.
+These fixed commands execute **on the host** in a temporary detached checkout of the reviewed commit with a 300-second timeout. Ignored files and local dependencies from the task worktree are absent. Studio passes only the command search path, language and time zone settings, system root where present, a temporary `GOCACHE` and the required auto-update flag. The host’s `HOME` is omitted. Even read-only workers can have a host command. Test scripts and plugins can read local data, use the network or modify files. Only approve commands for trusted projects. Agent tools inside a worker are governed separately by its CLI permissions.
 
-Studio flags changed test paths, common test configuration files and Git attribute files for review. Before host verification, Studio also checks the diff for removed or empty test files and some newly added skip markers. Inspect changes to assertions and test configuration yourself. A failed check can trigger a repair with the previous output and a higher allowed effort. See [retry policy](configuration.md#policy).
+Studio flags changed test paths, common test configuration files and Git attribute files for review. Before host verification, Studio also checks the diff for removed or empty test files and some newly added skip markers. Inspect changes to assertions and test configuration yourself. Exit codes 126 and 127 stop the step as environment/setup errors without repair or effort escalation. Other failed checks can trigger a repair with the previous output and a higher allowed effort. See [retry policy](configuration.md#policy).
 
 ## Monitor the work
 
@@ -104,7 +104,9 @@ git -C "$worktree_path" diff "$base_sha"
 
 Check the source branch and `wip_commit_sha`, the full diff and the destination branch. Keep the original checkout clean. If it has moved since planning, evaluate the intervening changes and retest before integrating.
 
-Review **Diff** for file warnings. Before checkpointing, Studio reports nonignored untracked files, including legitimate new source files. Each warning shows the count and up to 32 names. Warnings persist even if a later repair removes a file. They do not filter `git add -A`. Keep secrets out of the worktree and update project ignore rules before starting.
+Review **Diff** for file warnings. The dashboard marks invisible and bidirectional control characters with their code points, such as `[U+202E]`. When an Antigravity reviewer receives a truncated diff, it also gets the full list of changed files. Studio warns you before verification and merge. Inspect any changes beyond the 32,000-character excerpt yourself.
+
+Before checkpointing, Studio reports nonignored untracked files, including legitimate new source files. Each warning shows the count and up to 32 names. Warnings persist even if a later repair removes a file. They do not filter `git add -A`. Keep secrets out of the worktree and update project ignore rules before starting.
 
 Studio records the original branch as `base_branch` at live launch. Both merge options require a clean original checkout on that branch and a clean task worktree on the expected branch at the recorded checkpoint. Return to the original branch if you switched. Detached launches and older runs without a recorded branch cannot merge through Studio. Review the changes manually or launch a new run.
 

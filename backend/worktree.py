@@ -32,6 +32,46 @@ async def current_branch(repo: str) -> str:
 _peer_dirs: dict[pathlib.Path, pathlib.Path] = {}
 
 
+class GitFilterError(RuntimeError):
+    """Studio cannot safely use this repository's conversion filters."""
+
+
+# Match whole command strings, including the argument order installed by git-lfs.
+_LFS_COMMANDS = {
+    b"clean": {b"git-lfs clean -- %f"},
+    b"smudge": {b"git-lfs smudge -- %f", b"git-lfs smudge --skip -- %f"},
+    b"process": {b"git-lfs filter-process", b"git-lfs filter-process --skip"},
+}
+
+
+async def _check_filters(cwd: str, prefix: list[str]) -> None:
+    # Re-read every scope, including conditional includes and duplicate entries,
+    # with exactly the Git directory and worktree of the operation about to run.
+    rc, out, err = await capture(
+        [
+            *prefix,
+            "config",
+            "--includes",
+            "--null",
+            "--get-regexp",
+            r"^filter\..*\.(clean|smudge|process)$",
+        ],
+        cwd,
+    )
+    if rc == 1 and not out and not err:  # No matching keys.
+        return
+    if rc or err or not out.endswith(b"\0"):
+        raise GitFilterError("Could not verify Git filters. Check the repository and Git configuration.")
+    for entry in out[:-1].split(b"\0"):
+        key, _, command = entry.partition(b"\n")
+        operation = key.rsplit(b".", 1)[-1]
+        if command not in _LFS_COMMANDS.get(operation, ()):
+            raise GitFilterError(
+                f"Refusing to run Git with unsupported filter {os.fsdecode(key)!r}. "
+                "Only standard git-lfs filter commands are allowed."
+            )
+
+
 async def bind_peer(repo: str, path: str) -> None:
     root = pathlib.Path(path).absolute()
     rc, out, err = await _run_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
@@ -73,6 +113,7 @@ async def _git_bytes(cwd: str, command: str, *args: str) -> tuple[int, bytes, by
         cmd.extend([f"--git-dir={metadata}", f"--work-tree={root}"])
     elif root.parent.name == ".orch-worktrees":
         raise RuntimeError("Unregistered task worktree")
+    await _check_filters(cwd, cmd)
     cmd.append(command)
     if command in {"status", "diff"}:
         cmd.append("--ignore-submodules=all")
@@ -120,11 +161,13 @@ async def create_peer_worktree(repo_path: str, run_id: str) -> WorktreeInfo:
     peer_dir = root_path.parent / ".orch-worktrees" / f"{root_path.name}-{safe_id}"
     peer_dir.parent.mkdir(parents=True, exist_ok=True)
 
-    rc, _, err = await _run_git(repo_root, "worktree", "add", "-b", branch_name, str(peer_dir), base_sha)
+    rc, _, err = await _run_git(
+        repo_root, "worktree", "add", "--no-checkout", "-b", branch_name, str(peer_dir), base_sha
+    )
     if rc != 0:
         raise RuntimeError(f"Failed to create Git worktree at {peer_dir}: {err.strip()}")
 
-    await bind_peer(repo_root, str(peer_dir))
+    await _populate_checkout(repo_root, str(peer_dir))
     return WorktreeInfo(
         repo_root=repo_root,
         worktree_path=str(peer_dir),
@@ -420,17 +463,28 @@ async def require_checkpoint(path: str, sha: str) -> None:
         raise RuntimeError("Task worktree changed since verification was requested")
 
 
+async def _populate_checkout(repo: str, path: str) -> None:
+    # A different branch or gitdir can activate additional conditional filters.
+    # Check that configuration before Git materializes any files.
+    await bind_peer(repo, path)
+    rc, _, err = await _run_git(path, "read-tree", "-m", "-u", "HEAD")
+    if rc:
+        raise RuntimeError(f"Could not populate Git worktree: {err.strip()}")
+
+
 @asynccontextmanager
 async def verification_checkout(repo: str, sha: str):
     """Test exactly the reviewed commit, excluding ignored files and subsequent edits."""
     with tempfile.TemporaryDirectory(prefix="orch-verify-") as tmp:
-        path = str(pathlib.Path(tmp) / "checkout")
-        rc, _, err = await _run_git(repo, "worktree", "add", "--detach", path, sha)
+        path = str(pathlib.Path(tmp).resolve() / "checkout")
+        rc, _, err = await _run_git(repo, "worktree", "add", "--no-checkout", "--detach", path, sha)
         if rc:
             raise RuntimeError(err)
         try:
+            await _populate_checkout(repo, path)
             yield path
         finally:
+            _peer_dirs.pop(pathlib.Path(path), None)
             rc, _, err = await _run_git(repo, "worktree", "remove", "--force", path)
             if rc:
                 raise RuntimeError(f"Could not remove verification checkout: {err}")

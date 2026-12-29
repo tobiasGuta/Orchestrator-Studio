@@ -29,7 +29,7 @@ from .db import StateDB
 from .engine import OrchestratorEngine
 from .proc import capture
 from .quota import QuotaMonitor
-from .worktree import bind_peer, get_unified_diff, merge_worktree_to_main
+from .worktree import GitFilterError, bind_peer, get_unified_diff, merge_worktree_to_main
 
 
 class WebSocketHub:
@@ -311,14 +311,17 @@ async def create_run(req: LaunchRunRequest):
         repo_path = str(Path(req.repo_path).expanduser())
     except RuntimeError as exc:
         raise HTTPException(400, "Cannot expand repository path") from exc
-    run = await engine.launch_run(
-        profile=req.profile,
-        repo_path=repo_path,
-        goal=req.goal.strip(),
-        simulate=req.simulate,
-        require_approval=req.require_approval,
-        simulate_quota_pause=req.simulate_quota_pause,
-    )
+    try:
+        run = await engine.launch_run(
+            profile=req.profile,
+            repo_path=repo_path,
+            goal=req.goal.strip(),
+            simulate=req.simulate,
+            require_approval=req.require_approval,
+            simulate_quota_pause=req.simulate_quota_pause,
+        )
+    except GitFilterError as exc:
+        raise HTTPException(409, str(exc)) from exc
     return {"run": run}
 
 
