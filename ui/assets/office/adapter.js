@@ -3,7 +3,7 @@ const priority = ['RUNNING','VERIFICATION_GATE','PAUSED_QUOTA','OVERLOAD_BACKOFF
   'PREFLIGHT','AWAITING_APPROVAL','QUEUED','FAILED','SUCCEEDED'];
 
 export const labels = {
-  IDLE: 'Idle', PLANNING: 'Planning', APPROVAL: 'Approval needed',
+  ON_HOLD:'On hold', IDLE: 'Idle', PLANNING: 'Planning', APPROVAL: 'Approval needed',
   HELD: 'Stopped', DENIED: 'Permission denied', SETUP_ERROR: 'Setup error',
   QUEUED: 'Queued', WAITING: 'Waiting on tasks', PREFLIGHT: 'Preflight', READING: 'Reading',
   CODING: 'Editing', REVIEWING: 'Reviewing', RUNNING_TOOL: 'Using a tool', RUNNING: 'Running',
@@ -63,6 +63,7 @@ function activity(step, member, run, events, cancelled) {
     return 'FAILED';
   }
   if (run.status === 'FAILED') return 'HELD';
+  if (step.held && step.status!=='RUNNING' && step.status!=='PAUSED_QUOTA') return 'ON_HOLD';
   if (step.status === 'AWAITING_APPROVAL') return 'APPROVAL';
   if (['QUEUED','PREFLIGHT'].includes(step.status) && !member.planner) {
     if (run.steps.some(s => s.provider === step.provider && s.status === 'PAUSED_QUOTA')) return 'FROZEN';
@@ -114,7 +115,7 @@ function assignment(s) {
     if (Number.isFinite(value) && value >= 0) usage[key] = value;
   }
   return {id, task_id, role, role_name, title, status, provider, model, effort, base_effort:s.base_effort, sandbox, depends_on, wake_at,
-    updated_at:s.updated_at, usage, hasCheck:Boolean(s.verify_cmd), hasReport:sandbox === 'read-only' && Boolean(s.output_text)};
+    updated_at:s.updated_at, held:!!s.held, answering:!!s.mail?.some(m=>m.state==='sent'), usage, hasCheck:Boolean(s.verify_cmd), hasReport:sandbox === 'read-only' && Boolean(s.output_text)};
 }
 
 // Use the run's recorded assignments. Never substitute current profile settings for a past run.
@@ -132,7 +133,7 @@ export function project(run, preview = [], events = []) {
   for (const event of run?.timeline || []) {
     if (event.kind === 'step_dispatched') {
       dispatches.set(event.step_id, (dispatches.get(event.step_id) || 0) + 1);
-      contexts.set(event.step_id, event.report_context);
+      if (!event.followup) contexts.set(event.step_id, event.report_context);
     }
   }
   const members = Array.from(roster.values(), member => {

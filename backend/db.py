@@ -168,6 +168,21 @@ class StateDB:
                     UNIQUE(run_id, step_id)
                 );
 
+                CREATE TABLE IF NOT EXISTS memories (
+                    id TEXT PRIMARY KEY, project TEXT NOT NULL, scope TEXT NOT NULL,
+                    category TEXT NOT NULL, role TEXT NOT NULL, body TEXT NOT NULL,
+                    source_run TEXT NOT NULL, updated_at TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1
+                );
+                CREATE INDEX IF NOT EXISTS memory_project ON memories(project);
+                CREATE TABLE IF NOT EXISTS office_holds (
+                    step_id TEXT PRIMARY KEY REFERENCES steps(id) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS office_messages (
+                    id TEXT PRIMARY KEY, step_id TEXT NOT NULL REFERENCES steps(id) ON DELETE CASCADE,
+                    body TEXT NOT NULL, state TEXT NOT NULL, reply TEXT, created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS mail_step ON office_messages(step_id);
+
                 CREATE TABLE IF NOT EXISTS quota_snapshots (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     provider TEXT NOT NULL,
@@ -297,6 +312,8 @@ class StateDB:
                         member["character_slot"] = slot
                 run["discussion"] = bool(profile.get("discussion"))
                 run["source_run"] = profile.get("source_run")
+                run["rounds"] = profile.get("rounds", 1)
+                run["reserve_pct"] = profile.get("reserve_pct", 0)
                 planner = profile.get("roles", {}).get(planner_id)
                 if run["simulate"] and planner:
                     run["simulated_planner"] = {
@@ -312,6 +329,13 @@ class StateDB:
                         profile.get("roles", {}).get(step["role"], {}).get("name") or step["role"]
                     )
             run["sessions"] = self.list_worker_sessions(run_id)
+            run["receipts"] = [
+                {"step_id": row[0], "created_at": row[1], **json.loads(row[2])}
+                for row in conn.execute(
+                    "SELECT step_id,created_at,payload_json FROM events WHERE run_id=? AND kind='office_reply' ORDER BY id",
+                    (run_id,),
+                )
+            ]
             if run.get("status") == "FAILED":
                 replan = conn.execute(
                     """SELECT kind, json_extract(payload_json, '$.run_id') AS child
@@ -339,6 +363,7 @@ class StateDB:
                 dict(event)
                 for event in conn.execute(
                     """SELECT step_id, kind, created_at,
+                          json_extract(payload_json,'$.followup') AS followup,
                           CASE WHEN kind='step_dispatched' THEN json_extract(payload_json,'$.report_context') END AS context_json,
                           CASE WHEN kind='verification_result' THEN json_extract(payload_json,'$.passed') END AS passed
                    FROM events WHERE run_id = ?
@@ -350,6 +375,8 @@ class StateDB:
                 )
             ]
             for event in run["timeline"]:
+                if not event.get("followup"):
+                    del event["followup"]
                 refs = event.pop("context_json")
                 if refs is not None:
                     event["report_context"] = json.loads(refs)
@@ -364,6 +391,7 @@ class StateDB:
                 """SELECT step_id, kind, created_at,
                           json_extract(payload_json, '$.passed') AS passed,
                           json_extract(payload_json, '$.effort') AS effort,
+                          json_extract(payload_json, '$.followup') AS followup,
                           json_extract(payload_json, '$.report_context') AS refs,
                           CASE WHEN kind='step_failed' THEN
                             CASE WHEN json_array_length(payload_json,'$.denied_actions') > 0 THEN 'denied'
@@ -383,20 +411,29 @@ class StateDB:
                 history.append(event)
             return history
 
-    def list_runs(self, limit: int = 30) -> list[dict[str, Any]]:
+    def list_runs(self, limit: int = 30, *, include_active: bool = False) -> list[dict[str, Any]]:
         with self.read() as conn:
             rows = conn.execute(
                 """SELECT runs.*, json_extract(snapshot, '$.id') AS profile,
                           json_extract(snapshot, '$.name') AS profile_name,
                           json_extract(snapshot, '$.discussion') AS discussion
-                   FROM runs LEFT JOIN run_profiles ON run_id=runs.id ORDER BY created_at DESC LIMIT ?""",
-                (limit,),
+                   FROM runs LEFT JOIN run_profiles ON run_id=runs.id
+                   WHERE runs.id IN (SELECT id FROM runs ORDER BY created_at DESC LIMIT ?)
+                      OR (? AND status NOT IN ('SUCCEEDED', 'FAILED'))
+                   ORDER BY created_at DESC""",
+                (limit, include_active),
             ).fetchall()
             out = []
             for row in rows:
                 d = dict(row)
                 d["simulate"] = bool(d["simulate"])
                 d["require_approval"] = bool(d["require_approval"])
+                d["floor"] = [dict(item) for item in conn.execute(
+                    """SELECT role,status,provider,json_extract(token_usage_json,'$.total_tokens') AS tokens,
+                              h.step_id IS NOT NULL AS held
+                       FROM steps LEFT JOIN office_holds h ON h.step_id=steps.id WHERE run_id=?""",
+                    (d["id"],),
+                )]
                 out.append(d)
             return out
 
@@ -436,6 +473,12 @@ class StateDB:
 
     def _hydrate_step(self, row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
+        with self.read() as conn:
+            d["held"] = bool(conn.execute("SELECT 1 FROM office_holds WHERE step_id=?", (d["id"],)).fetchone())
+            d["mail"] = [dict(m) for m in conn.execute(
+                "SELECT id,state,body,reply,created_at FROM office_messages WHERE step_id=? ORDER BY created_at",
+                (d["id"],),
+            )]
         d["escalate_to"] = json.loads(d.pop("escalate_json") or "[]")
         d["target_files"] = json.loads(d.pop("target_files_json") or "[]")
         d["depends_on"] = json.loads(d.pop("depends_on_json") or "[]")
@@ -485,6 +528,12 @@ class StateDB:
             if current != new_status and new_status not in VALID_STEP_TRANSITIONS[current]:
                 raise ValueError(
                     f"Illegal step state transition for {step_id}: {current} -> {new_status}"
+                )
+            if current == "RUNNING" and new_status != current:
+                # A successful turn has already saved its answer. Never resend uncertain mail.
+                conn.execute(
+                    "UPDATE office_messages SET state='unconfirmed' WHERE step_id=? AND state='sent'",
+                    (step_id,),
                 )
             updates = self._step_updates(fields)
             if "token_usage" in updates:

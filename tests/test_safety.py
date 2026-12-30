@@ -1413,14 +1413,19 @@ def test_office_discussion_turns(orch, repo, simulate, dirty):
     ]
 
 
-def test_office_replan_is_separate_and_needs_approval(orch, repo):
+@pytest.mark.parametrize("strategy, expected", [
+    ("adapt", "different approach"), ("split", "independently verified"), ("review", "independent read-only")
+])
+def test_office_replan_is_separate_and_needs_approval(orch, repo, strategy, expected):
     from backend.office import OfficeRequest
 
     snapshot = orch.cfg.snapshot()
     orch.db.create_run("parent", str(repo), "original", True, False, profile=snapshot)
 
     async def replan():
-        result = await orch.office_followup("parent", OfficeRequest(action="replan", message="Try again"))
+        result = await orch.office_followup(
+            "parent", OfficeRequest(action="replan", message="Try again", strategy=strategy)
+        )
         await orch._run_tasks[result["id"]]
         return orch.db.get_run(result["id"])
 
@@ -1429,6 +1434,7 @@ def test_office_replan_is_separate_and_needs_approval(orch, repo):
     assert result["source_run"] == "parent" and result["id"] != "parent"
     assert orch.db.run_profile(result["id"])["roles"] == snapshot["roles"]
     assert "Try again" in result["goal"] and "original" in result["goal"]
+    assert expected in result["goal"]
     assert not orch.db.get_run("parent")["steps"]
 
 
@@ -1473,3 +1479,211 @@ def test_office_replan_after_exhaustion_only(orch, repo, opt_in, failure):
         assert len(db.list_runs()) == 2
 
     asyncio.run(run())
+
+
+def test_meeting_rounds_quota_and_receipts(orch, repo):
+    from backend.office import OfficeRequest
+
+    snapshot = orch.cfg.snapshot()
+    for role in snapshot["roles"].values():
+        role.update(effort="low", escalate_to=[])
+    orch.db.create_run("p", str(repo), "goal", False, True, profile=snapshot)
+    req = OfficeRequest(action="discuss", roles=["planner", "boilerplate"], message="Compare.",
+                        rounds=2, reserve_pct=10, confirm_live=True)
+    prompts = []
+
+    async def worker(run, step, prompt, resume):
+        assert step["sandbox"] == "read-only" and step["effort"] == "low"
+        assert not step["verify_cmd"] and not step["escalate_to"]
+        prompts.append(prompt)
+        reply = "Answer-" + step["task_id"]
+        if len(prompts) == 2:
+            reply += "\n[ACK invalid]"
+        if len(prompts) > 2:
+            codes = json.loads(prompt.split("Receipt codes: ")[-1])
+            reply += "".join(f"\n[ACK {code}]" for code in codes.values())
+        return WorkerOutcome("SUCCESS", response_text=reply)
+
+    orch._run_live_worker = worker
+    orch.agy.finish_step = AsyncMock(side_effect=lambda rid, sid, result: result)
+    orch.quota.get_quota.side_effect = [report(0.1), report(0.05), *[report(0.8) for _ in range(5)]]
+
+    async def go():
+        rid = (await orch.office_followup("p", req))["id"]
+        await orch._run_tasks[rid]
+        paused = orch.db.get_run(rid)
+        assert paused["status"] == "PAUSED_QUOTA" and paused["wip_commit_sha"] == paused["base_sha"]
+        assert (await orch.resume_run(rid))["status"] == "PAUSED_QUOTA" and not prompts
+        await orch.resume_run(rid)
+        await orch._run_tasks[rid]
+        run = orch.db.get_run(rid)
+        assert run["status"] == "SUCCEEDED", run.get("error")
+        assert len(prompts) == 4 and "Answer-t3" in prompts[-1] and "minority views" in prompts[-1]
+        assert run["receipts"][0]["acknowledged"] == []
+        assert run["receipts"][-1]["acknowledged"] == ["t1", "t2", "t3"]
+        assert run["steps"][-1]["output_text"] == "Answer-t4"
+        assert all(call.kwargs["force"] for call in orch.quota.get_quota.await_args_list)
+        assert "Answer-t" not in json.dumps(orch.db.office_history(rid))
+
+    asyncio.run(go())
+
+
+def test_operator_hold_and_message_resume_same_session(orch, repo):
+    from backend.collaboration import Control
+
+    async def go():
+        db = orch.db
+        db.create_run("r", str(repo), "goal", False, False, profile=orch.cfg.snapshot())
+        await orch._prepare_workspace(db.get_run("r"))
+        orch._insert_plan_steps("r", [task()], False)
+        db.update_run("r", status="RUNNING")
+        arrived, release = asyncio.Event(), asyncio.Event()
+        prompts = []
+
+        async def worker(run, step, prompt, resume):
+            prompts.append(prompt)
+            if len(prompts) == 1:
+                db.upsert_worker_session("r", "r:t1", step["provider"], step["model"], step["effort"],
+                                         run["worktree_path"], "RUNNING", external_session_id="original")
+                arrived.set()
+                await release.wait()
+                return WorkerOutcome("SUCCESS", response_text="done")
+            assert resume == "original" and "What changed?" in prompt
+            code = json.loads(prompt.split("Receipt codes: ")[-1])["operator"]
+            return WorkerOutcome("SUCCESS", response_text=f"Explanation\n[ACK {code}]")
+
+        orch._run_live_worker = worker
+        orch.agy.finish_step = AsyncMock(side_effect=lambda rid, sid, result: result)
+        orch._run_verification_gate = AsyncMock(return_value=(True, "ok"))
+        orch._schedule("r")
+        await asyncio.wait_for(arrived.wait(), 4)
+        base = dict(step_id="r:t1", role="boilerplate")
+        await orch.control_step("r", Control(**base, action="hold"))
+        release.set()
+        for _ in range(300):
+            if db.get_run("r")["wip_commit_sha"]:
+                break
+            await asyncio.sleep(0.01)
+        assert db.get_step("r:t1")["held"] and not orch._run_verification_gate.called
+        with pytest.raises(ValueError, match="Confirm"):
+            await orch.control_step("r", Control(**base, action="message", message="question"))
+        msg = Control(**base, action="message", message="What changed?", confirm_live=True)
+        await orch.control_step("r", msg)
+        with pytest.raises(ValueError, match="pending"):
+            await orch.control_step("r", msg)
+        await orch.control_step("r", Control(**base, action="release"))
+        await asyncio.wait_for(orch._run_tasks["r"], 4)
+        step = db.get_step("r:t1")
+        assert step["status"] == "SUCCEEDED", db.get_run("r")["error"]
+        assert step["mail"][0]["state"] == "acknowledged" and step["mail"][0]["reply"] == "Explanation"
+        assert len(prompts) == orch.quota.get_quota.await_count == 2
+        assert step["attempt"] == orch._run_verification_gate.await_count == 1
+        assert "What changed?" not in json.dumps(db.list_events("r"))
+        events = db.get_run("r")["timeline"]
+        assert [bool(e.get("followup")) for e in events if e["kind"] == "step_dispatched"] == [False, True]
+
+    asyncio.run(go())
+
+
+def test_controls_are_scoped_to_task_and_role(orch, repo):
+    from backend.collaboration import Control, control
+
+    db = orch.db
+    db.create_run("r", str(repo), "goal", True, False, profile=orch.cfg.snapshot())
+    orch._insert_plan_steps("r", [task()], False)
+    db.update_run("r", status="RUNNING")
+
+    def send(action, **kwargs):
+        control(db, "r", Control(action=action, step_id="r:t1", role="boilerplate", **kwargs))
+
+    send("hold")
+    send("message", message="Keep tests")
+    with pytest.raises(ValueError):
+        send("assign", target="core_logic")
+    send("withdraw", message_id=db.get_step("r:t1")["mail"][0]["id"])
+    with pytest.raises(ValueError):
+        send("assign", target="security_review")
+    send("assign", target="core_logic")
+    assert db.get_step("r:t1")["role"] == "core_logic" and db.get_step("r:t1")["held"]
+    with pytest.raises(ValueError, match="Assignment changed"):
+        send("release")
+    assert db.list_runs()[0]["floor"][0]["held"] == 1
+    db.update_run("r", status="FAILED")
+    assert db.delete_history("r")
+    with db.read() as conn:
+        assert not conn.execute("SELECT * FROM office_holds").fetchall()
+
+
+def test_interrupted_message_is_unconfirmed_and_never_replayed(orch, repo):
+    from backend import collaboration
+
+    db = orch.db
+    db.create_run("r", str(repo), "goal", True, False, profile=orch.cfg.snapshot())
+    orch._insert_plan_steps("r", [task()], False)
+    db.update_run("r", status="RUNNING")
+    collaboration.control(db, "r", collaboration.Control(
+        step_id="r:t1", role="boilerplate", action="message", message="Explain the change"
+    ))
+    db.transition_step("r:t1", "PREFLIGHT")
+    step = db.transition_step("r:t1", "RUNNING")
+    prompt, mail, _ = collaboration.prepare_turn(db, step, "task", [])
+    assert mail and "Explain the change" in prompt
+    assert db.transition_step("r:t1", "CRASH_RECOVERY")["mail"][0]["state"] == "unconfirmed"
+    db.transition_step("r:t1", "PREFLIGHT")
+    step = db.transition_step("r:t1", "RUNNING")
+    assert collaboration.prepare_turn(db, step, "task", []) == ("task", None, {})
+
+
+def test_office_floors_include_older_active_runs(orch, repo):
+    db = orch.db
+    for rid in ("running", "older", "latest"):
+        db.create_run(rid, str(repo), "goal", True, False, profile=orch.cfg.snapshot())
+        db.update_run(rid, status="RUNNING" if rid == "running" else "SUCCEEDED")
+    with db.tx() as conn:
+        for index, rid in enumerate(("running", "older", "latest")):
+            conn.execute("UPDATE runs SET created_at=? WHERE id=?", (f"2026-01-0{index+1}", rid))
+    assert [r["id"] for r in db.list_runs(limit=1, include_active=True)] == ["latest", "running"]
+
+
+def test_office_followups_do_not_implicitly_forward_inserted_notes(orch, repo):
+    from backend.office import OfficeRequest, prepare_followup
+
+    snapshot = orch.cfg.snapshot()
+    orch.db.create_run("p", str(repo), "original goal", True, True, profile=snapshot)
+    parent = orch.db.get_run("p")
+    question = OfficeRequest(action="discuss", message="New question", roles=["planner"])
+    for action in ("discuss", "replan"):
+        request = OfficeRequest(action=action, roles=["planner"] if action == "discuss" else [],
+                                message="Private memory from one draft")
+        saved, goal = prepare_followup(parent, snapshot, request)
+        assert "Private memory" in goal
+        next_profile, _ = prepare_followup({**parent, "goal": goal}, saved, question)
+        assert "original goal" in next_profile["context"]
+        assert "Private memory" not in next_profile["context"]
+
+
+def test_scheduled_followup_remains_bound_during_quota_wait(orch, repo):
+    from backend import collaboration
+
+    db = orch.db
+    db.create_run("r", str(repo), "goal", True, False, profile=orch.cfg.snapshot())
+    orch._insert_plan_steps("r", [task()], False)
+    db.update_run("r", status="RUNNING")
+    db.transition_step("r:t1", "PREFLIGHT")
+    db.transition_step("r:t1", "RUNNING")
+    base = dict(step_id="r:t1", role="boilerplate")
+    message = collaboration.Control(**base, action="message", message="Why?")
+    collaboration.control(db, "r", message)
+    step = db.transition_step("r:t1", "VERIFICATION_GATE", output_text="done")
+    collaboration.schedule_followup(db, step)
+    step = db.transition_step("r:t1", "PAUSED_QUOTA")
+    assert step["mail"][0]["state"] == "scheduled"
+    withdraw = collaboration.Control(**base, action="withdraw", message_id=step["mail"][0]["id"])
+    with pytest.raises(ValueError, match="no longer queued"):
+        collaboration.control(db, "r", withdraw)
+    with pytest.raises(ValueError, match="pending"):
+        collaboration.control(db, "r", message)
+    db.transition_step("r:t1", "PREFLIGHT")
+    step = db.transition_step("r:t1", "RUNNING")
+    prompt, mail, _ = collaboration.prepare_turn(db, step, "task", [])
+    assert "Why?" in prompt and mail["id"] == withdraw.message_id

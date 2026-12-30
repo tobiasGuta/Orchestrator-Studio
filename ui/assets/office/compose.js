@@ -1,20 +1,35 @@
 import {safe} from './inspector.js';
-import {roleProvider} from './adapter.js';
+import {roleProvider, quotaFor} from './adapter.js';
+import {library} from './library.js';
 
-// User-written notes stay in the browser unless explicitly included in a message.
+export async function control(run,task,action,options={}) {
+  if (run.replay || run.id!==state.activeRun?.id) return;
+  await api('/api/runs/'+encodeURIComponent(run.id)+'/office/control',{
+    method:'POST',body:JSON.stringify({action,role:task.role,step_id:task.id,...options})
+  });
+}
+
+// The role notebook is local to this browser. The memory library is stored on the Studio server.
 export function compose(getContext, showRun) {
   const dialog = $('officeCompose'), form = $('officeMessage'), input = $('messageText');
-  let action, origin, participants, key;
+  const openLibrary = library();
+  let action, origin, participants, key, task;
+  $('officeMemory').onclick = ()=> {
+    const {run,selected} = getContext();
+    openLibrary(run,selected);
+  };
+  $('insertMemory').onclick = ()=>openLibrary(origin,task?.role || getContext().selected,insert);
   const notes = () => {
     try { return localStorage.getItem(key) || ''; }
     catch { return ''; }
   };
-  function open(mode) {
+  function open(mode, target, draft) {
     const {run, selected, looks} = getContext();
     if (!selected || run?.replay) return;
+    task = target;
     action = mode;
     origin = run;
-    key = 'studio.office.notebook.'+selected;
+    key = 'studio.office.notebook.'+(task?.role || selected);
     const editing = mode === 'notes', asking = mode === 'discuss';
     if (!editing && !run?.team?.length) return;
     $('messageTitle').textContent = editing ? 'Role notebook' : asking ? 'Ask the team' : 'Request a new plan';
@@ -52,9 +67,24 @@ export function compose(getContext, showRun) {
     }
     $('messageHint').textContent = editing ?
       'Notes are shared by role ID across projects on this Studio address. Clear the text and save to forget. Keep secrets out.' :
-      asking ? 'Each participant gets a read-only turn on a separate copy of the current committed project. Later participants receive excerpts of earlier replies. The question and replies are saved in run history.' :
-      'The saved planner will create a separate plan from the committed project. The existing run stays unchanged. Execution needs your approval.';
+      asking ? 'Each participant gets a read-only turn on a separate copy of the current committed project. The original project goal and task summary are shared. Later participants receive excerpts of earlier replies. The question and replies are saved in run history.' :
+      'The saved planner will create a separate plan from the committed project. The original project goal and task summary are shared. Execution needs your approval.';
     $('sendMessage').textContent = editing ? 'Save notes' : asking ? 'Start discussion' : 'Request plan';
+    $('insertMemory').hidden = editing;
+    $('meetingOptions').hidden = $('meetingBudget').hidden = !asking;
+    $('strategyLabel').hidden = mode!=='replan';
+    $('recoveryStrategy').value = 'adapt';
+    $('meetingReserve').value = '0';
+    $('meetingRounds').value = '1';
+    if (asking) number();
+    if (task) {
+      $('messageTitle').textContent = 'Message · '+task.task_id+' · '+task.role;
+      $('messageLabel').textContent = 'Question or instruction';
+      $('messageHint').textContent = 'Queued work receives this with its assignment. During execution this requests another turn before verification, using the same permissions. The current turn must succeed first. Messages and replies are stored in history.';
+      $('sendMessage').textContent = 'Queue message';
+      input.value = '';
+    }
+    if (draft) input.value = draft;
     dialog.showModal();
     input.focus();
   }
@@ -65,8 +95,23 @@ export function compose(getContext, showRun) {
       label.querySelector('b').textContent = n || '';
       box.disabled = !n && participants.length>=8;
     }
-    $('sendMessage').disabled = !participants.length;
+    const rounds = Number($('meetingRounds').value);
+    const turns = participants.length * rounds;
+    const {reports} = getContext();
+    const counts = new Map();
+    for (const role of participants) {
+      const m = origin.team.find(m=>m.role===role);
+      const values = quotaFor(reports[m.provider],m.model).filter(b=>!b.disabled).map(b=>b.remaining_pct);
+      const pct = values.length && values.every(Number.isFinite) ? Math.min(...values)+'% left' : 'unknown';
+      const name = roleProvider(m.provider)+(origin.simulate?'':' ('+pct+')');
+      counts.set(name,(counts.get(name)||0)+rounds);
+    }
+    $('meetingBudget').textContent = turns>8 ? 'Eight turns maximum. Select fewer participants.' :
+      [turns+' planned turns', ...Array.from(counts,([key,n])=>key+' × '+n)].join(' · ')+
+      (origin.simulate?' · simulated':' · quota checked before each turn. Usage varies, retries may cost more.');
+    $('sendMessage').disabled = !turns || turns>8;
   }
+  $('meetingRounds').onchange = number;
   $('agentNotes').onclick = () => open('notes');
   $('officeAsk').onclick = () => open('discuss');
   $('officeReplan').onclick = () => open('replan');
@@ -75,6 +120,7 @@ export function compose(getContext, showRun) {
     const message = (input.value+'\n'+context).trim();
     if (message.length>input.maxLength) return alert('Shorten the message before inserting this context.');
     input.value = message;
+    return true;
   }
   $('includeNotes').onclick = () => insert(notes());
   $('includeReplies').onclick = () => {
@@ -94,14 +140,24 @@ export function compose(getContext, showRun) {
     }
     if (!message || !origin || getContext().run?.id !== origin.id) return;
     const roles = action === 'discuss' ? participants : [];
-    const pins = (action==='discuss' ? roles.map(id=>origin.team.find(m=>m.role===id)) : origin.team.filter(m=>m.planner))
+    const pins = (task ? [task] : action==='discuss' ? roles.map(id=>origin.team.find(m=>m.role===id)) : origin.team.filter(m=>m.planner))
       .map(m=>m.role+' · '+m.model+' · '+m.effort).join('\n');
-    if (!origin.simulate && !confirm('Start a separate LIVE run using subscription quota?\n'+origin.repo_path+'\n'+pins+
-        '\nThe new run will receive your message and source goal and task summary.')) return;
+    const meeting = action==='discuss';
+    const extra = meeting ? {rounds:Number($('meetingRounds').value),reserve_pct:Number($('meetingReserve').value)}
+      : {strategy:$('recoveryStrategy').value};
+    const warning = task ? 'Send to the LIVE worker? An additional turn can use quota.\n' :
+      'Start a separate LIVE run using subscription quota? Includes the original project goal and task summary.\n';
+    if (!origin.simulate && !confirm(warning+origin.repo_path+'\n'+pins+
+        (meeting?'\n'+$('meetingBudget').textContent+'\nPause at '+extra.reserve_pct+'% remaining.':''))) return;
     $('sendMessage').disabled = true;
     try {
+      if (task) {
+        await control(origin,task,'message',{message,confirm_live:!origin.simulate});
+        dialog.close();
+        return;
+      }
       const {run} = await api('/api/runs/'+encodeURIComponent(origin.id)+'/office',{
-        method:'POST',body:JSON.stringify({action, roles, message, confirm_live:!origin.simulate})
+        method:'POST',body:JSON.stringify({action, roles, message, ...extra, confirm_live:!origin.simulate})
       });
       dialog.close();
       await showRun(run);
@@ -109,4 +165,8 @@ export function compose(getContext, showRun) {
     finally { $('sendMessage').disabled = false; }
   };
   dialog.onclose = () => { input.value=''; $('sendMessage').disabled=false; };
+  open.refreshBudget = () => {
+    if (dialog.open && action==='discuss' && !$('sendMessage').disabled) number();
+  };
+  return open;
 }

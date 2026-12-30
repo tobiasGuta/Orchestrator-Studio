@@ -571,3 +571,32 @@ def test_office_api_guardrails(isolated_client):
     db.update_run("discussion", status="SUCCEEDED")
     assert isolated_client.post(path + "/merge", headers=headers).status_code == 400
     assert isolated_client.get(path + "/office", headers=headers).json() == {"history": []}
+
+
+def test_office_memory_scopes_and_versions(isolated_client, tmp_path):
+    client = isolated_client
+    module = client.app.state.test_module
+    headers = {"host": "localhost:8765"}
+    for rid, project in (("a", "first"), ("b", "second"), ("c", "first")):
+        module.db.create_run(rid, str(tmp_path / project), "goal", True, True, profile=module.cfg.snapshot())
+    a, b, c = (f"/api/runs/{rid}/memory" for rid in "abc")
+    note = {"scope": "project", "text": "Use small fixtures", "category": "fact"}
+    assert client.get(a, headers={**headers, "X-Studio-Token": "bad"}).status_code == 401
+    key = client.post(a, headers=headers, json=note).json()["id"]
+    from backend import collaboration
+    reopened = type(module.db)(module.db.db_path)
+    try:
+        assert collaboration.memories(reopened, reopened.get_run("a"))[0]["text"] == note["text"]
+    finally:
+        reopened.close()
+    assert client.get(b, headers=headers).json()["entries"] == []
+    assert client.get(c, headers=headers).json()["entries"][0]["text"] == note["text"]
+    assert client.delete(f"{b}/{key}?revision=1", headers=headers).status_code == 409
+    assert client.put(f"{a}/{key}?revision=1", headers=headers, json={**note,"text":"Updated"}).status_code == 200
+    assert client.put(f"{a}/{key}?revision=1", headers=headers, json=note).status_code == 409
+    for extra in ({"text": "api_key=private"}, {"text": "bad\u202e"}, {"text": "bad\u200b"}, {"scope":"role", "role":"unknown"}):
+        assert client.post(a, headers=headers, json={**note, **extra}).status_code == 400
+    assert client.post(a, headers=headers, json={**note, "scope":"personal"}).status_code == 200
+    assert len(client.get(b, headers=headers).json()["entries"]) == 1
+    assert client.delete(f"{a}/{key}?revision=2", headers=headers).status_code == 200
+    assert "small fixtures" not in str(module.db.get_run("a"))

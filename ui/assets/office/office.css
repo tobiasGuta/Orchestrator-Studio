@@ -75,6 +75,13 @@
   color: #fff7e4;
   background: var(--edge);
 }
+#officeQuote {
+  position:absolute; bottom:8px; max-width:90%; padding:6px 12px; pointer-events:none;
+  background:#fff9e8; color:#241b32; border:2px solid #261d39; border-radius:9px;
+  box-shadow:0 3px 0 #261d39; font-size:13px; overflow-wrap:anywhere;
+  display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden;
+}
+#officeQuote[hidden] {display:none}
 #floorSpace {
   position: relative;
   display: grid;
@@ -258,3 +265,32 @@
 @media(max-width:480px) {
   #officeTools .officeModes button {flex:1 1 30%}
 }
+
+/* Operator actions stay separate from the animated room. */
+#officeLibrary[open], #memoryForm, #memoryList, .memoryFields label {
+  display:grid;gap:10px;min-width:0
+}
+#officeLibrary p {margin:0;overflow-wrap:anywhere;white-space:pre-wrap;font-size:13px}
+#officeLibrary :is(input,textarea,select) {min-width:0;width:100%;padding:9px}
+#officeLibrary h3 {margin:5px 0 0;font-size:14px}
+#memoryList {max-height:30vh;overflow:auto}
+#memoryList article {background:var(--subtle);border-radius:10px;padding:12px}
+#memoryList article p {margin:6px 0 10px}
+#memoryList article button {margin-right:6px;padding:5px 10px}
+#memoryForm .tools {justify-content:flex-end}
+.memoryFields {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.memoryFields label {font-size:12px;gap:5px}
+#meetingBudget {padding:9px 12px;background:var(--soft);border-radius:8px;line-height:1.5}
+#strategyLabel select {display:block;width:100%;margin-top:5px}
+.taskControls {display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:0 0 6px 5px}
+#roomBody .taskControls button {width:auto;padding:4px 10px;color:var(--accent);font-size:12px}
+#roomBody .projectFloor {flex-wrap:wrap;gap:8px;padding:12px}
+.projectFloor>span {min-width:0;overflow-wrap:anywhere}
+.floorRoles {display:flex;flex-wrap:wrap;gap:5px;width:100%}
+.floorRole {padding:4px 8px;background:var(--subtle);border-radius:5px;font-size:11px}
+.floorRole::before {content:'';background:var(--muted);width:7px;height:7px;display:inline-block;border-radius:50%;margin-right:5px}
+.floorRole[data-status=RUNNING]::before {background:var(--accent)}
+.floorRole[data-status=SUCCEEDED]::before {background:#16a879}
+.floorRole[data-status=PAUSED_QUOTA]::before {background:#e29414}
+.floorRole[data-status=FAILED]::before {background:#de514d}
+@media(max-width:480px){.memoryFields {grid-template-columns:minmax(0,1fr)}}

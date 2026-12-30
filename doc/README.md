@@ -16,6 +16,7 @@ Preview features require their corresponding implementation. Adding fields to an
 
 ## Reference by task
 
+- **Agent Office** users can [run a meeting, steer tasks and manage memory](collaboration.md).
 - **Operators** can [check quota and resume](operations.md#quota-pauses), [investigate a failure](operations.md#diagnosis) or [back up and retire runs](operations.md#backups-and-cleanup).
 - **Team designers** can [adapt a profile](configuration.md#build-a-profile), [set retry budgets](configuration.md#policy) and inspect the [four-role example](../examples/hybrid.yaml).
 - **Integrators** can look up [routes](api.md#routes), [approval payloads](api.md#approve-a-plan) and [stream messages](api.md#websocket).

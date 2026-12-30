@@ -339,6 +339,7 @@
           <button data-room="capacity">Servers</button>
           <button data-room="runs">Floors</button>
         </div>
+        <button id="officeMemory" hidden>Memory</button>
         <button id="officeReplay" hidden>▶ Replay</button>
         <button id="officeAsk" hidden>Discuss</button>
         <button id="officeReplan" hidden>New plan</button>
@@ -360,6 +361,7 @@
                   <option value="day">Day</option><option value="rain">Rain</option><option value="night">Night</option>
                 </select>
                 <button aria-pressed="true" id="officeBubbles">Bubbles</button>
+                <button aria-pressed="false" id="officeReplies" title="Show a reply excerpt for the selected agent" hidden>Replies</button>
                 <button aria-pressed="true" id="officeLabels">Labels</button>
                 <button aria-pressed="false" id="officeCrt" title="CRT scanlines">CRT</button>
                 <button aria-pressed="false" id="officeSound">Sound</button>
@@ -367,7 +369,8 @@
               </div>
             </div>
             <div id="floorSpace"><canvas id="officeCanvas" width="384" height="240" role="img"
-              aria-label="Pixel office. Select a character on the floor or from the team below."></canvas></div>
+              aria-label="Pixel office. Select a character on the floor or from the team below."></canvas>
+              <div id="officeQuote" hidden></div></div>
           </div>
           <section id="roomPanel" class="card" aria-labelledby="roomTitle">
             <div class="row"><h2 id="roomTitle">Whiteboard</h2><small id="roomCount"></small></div>
@@ -391,13 +394,37 @@
           <button id="agentNotes">Role notebook</button>
         </section>
       </div>
+      <dialog id="officeLibrary" class="officeDialog" aria-labelledby="libraryTitle">
+        <div class="row"><h2 id="libraryTitle">Memory library</h2><button id="closeLibrary">Close</button></div>
+        <p id="libraryScope"></p>
+        <small>Local SQLite · stored as plain text. Only inserted notes go to agents. Deleting a note leaves prior messages intact. Keep secrets out.</small>
+        <input type="search" id="memorySearch" aria-label="Search memories" placeholder="Search notes, categories or roles">
+        <div id="memoryList"></div>
+        <form id="memoryForm">
+          <h3 id="memoryMode">New memory</h3>
+          <div class="memoryFields">
+            <label>Visibility<select id="memoryScope"><option value="project">This project</option><option value="role">Project role</option><option value="personal">All projects</option></select></label>
+            <label>Category<select id="memoryCategory"><option value="fact">Fact</option><option value="preference">Preference</option><option value="decision">Decision</option><option value="lesson">Lesson learned</option></select></label>
+          </div>
+          <label id="memoryRoleRow" hidden>Role<select id="memoryRole"></select></label>
+          <textarea id="memoryBody" aria-label="Memory text" maxlength="2000" rows="3" required placeholder="What should you remember for next time?"></textarea>
+          <div class="tools"><button id="clearMemory" type="button">Clear</button><button class="primary">Save memory</button></div>
+        </form>
+      </dialog>
       <dialog id="officeCompose" class="officeDialog">
         <form id="officeMessage">
           <h2 id="messageTitle"></h2>
           <small id="messageScope"></small>
           <fieldset id="officeParticipants"><legend>Read-only participants · select in speaking order</legend></fieldset>
+          <div id="meetingOptions" class="memoryFields">
+            <label>Meeting format<select id="meetingRounds"><option value="1">One round</option><option value="2">Two rounds · debate</option></select></label>
+            <label>Pause at or below<select id="meetingReserve"><option value="0">Quota exhausted</option><option value="5">5% left</option><option value="10">10% left</option><option value="20">20% left</option><option value="30">30% left</option></select></label>
+          </div>
+          <small id="meetingBudget"></small>
+          <label id="strategyLabel">Recovery approach<select id="recoveryStrategy"><option value="adapt">Investigate blockers</option><option value="split">Split into smaller tasks</option><option value="review">Independent review first</option></select></label>
           <label id="messageLabel" for="messageText">Question</label>
           <textarea id="messageText" maxlength="4000" rows="5" required></textarea>
+          <button id="insertMemory" type="button">Insert memory…</button>
           <button id="includeReplies" type="button" hidden>Insert reply excerpts</button>
           <button id="includeNotes" type="button">Insert role notes</button>
           <p id="messageHint"></p>
@@ -562,7 +589,7 @@
               state.activeRun = data.run;
               renderActiveRun();
               if (state.activeTab === "diff") loadDiff(data.run.id).catch(showError);
-            }
+            } else if (inOffice()) syncOffice();
           } else if (data.type === "event" && data.event) {
             if (state.activeRunId === data.event.run_id) {
               state.events.push(data.event);

@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 
 import verify_env
 
+from . import collaboration
 from .config import (
     DEFAULT_ANTIGRAVITY_MODELS,
     MODEL_EFFORT_CATALOG,
@@ -332,7 +333,7 @@ async def get_quota(force: bool = False):
 
 @app.get("/api/runs")
 async def list_runs():
-    return {"runs": db.list_runs(limit=30)}
+    return {"runs": db.list_runs(limit=30, include_active=True)}
 
 
 @app.post("/api/runs")
@@ -414,6 +415,55 @@ async def office_followup(run_id: str, req: OfficeRequest):
         raise HTTPException(400, str(exc)) from exc
     except GitFilterError as exc:
         raise HTTPException(409, str(exc)) from exc
+
+
+@app.post("/api/runs/{run_id}/office/control")
+async def office_control(run_id: str, req: collaboration.Control):
+    try:
+        await engine.control_step(run_id, req)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return {"ok": True}
+
+
+def memory_source(run_id):
+    run = db.get_run(run_id)
+    if not run or not run.get("repo_path"):
+        raise HTTPException(404, "Project unavailable.")
+    return run
+
+
+@app.get("/api/runs/{run_id}/memory")
+async def list_memory(run_id: str):
+    return {"entries": collaboration.memories(db, memory_source(run_id))}
+
+
+@app.post("/api/runs/{run_id}/memory")
+async def add_memory(run_id: str, req: collaboration.Memory):
+    try:
+        return {"id": collaboration.save_memory(db, memory_source(run_id), req)}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.put("/api/runs/{run_id}/memory/{key}")
+async def edit_memory(run_id: str, key: str, revision: int, req: collaboration.Memory):
+    try:
+        return {"id": collaboration.save_memory(db, memory_source(run_id), req, key, revision)}
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@app.delete("/api/runs/{run_id}/memory/{key}")
+async def forget_memory(run_id: str, key: str, revision: int):
+    run = memory_source(run_id)
+    with db.tx() as conn:
+        if not conn.execute(
+            "DELETE FROM memories WHERE id=? AND revision=? AND (project=? OR scope='personal')",
+            (key, revision, run["repo_path"]),
+        ).rowcount:
+            raise HTTPException(409, "Memory changed or unavailable. Reopen the library.")
+    return {"ok": True}
 
 
 @app.post("/api/runs/{run_id}/approve")
@@ -557,7 +607,7 @@ async def websocket_endpoint(ws: WebSocket):
         return
     await ws_hub.connect(ws)
     try:
-        await ws.send_json({"type": "hello", "runs": db.list_runs(limit=15)})
+        await ws.send_json({"type": "hello", "runs": db.list_runs(limit=15, include_active=True)})
         while True:
             msg = await ws.receive_text()
             if msg == "ping":

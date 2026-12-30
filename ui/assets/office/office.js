@@ -106,12 +106,32 @@ function render(effects = [], reset = false) {
   const tasks = view.members.flatMap(m=>m.tasks).filter(t=>t.task_id!=='plan');
   const lights = ['antigravity','openai'].map(key=>signal(reports[key]));
   scene.paint(pageLooks, selected, {...settings, tasks, lights, motion:settings.motion && !stale}, effects, reset);
-  rooms({run,view,looks,reports,select,switchRun});
+  rooms({run,view,looks,reports,select,switchRun,openComposer,stale});
   roster();
   inspect(view.members.find(m=>m.id===selected), pageLooks.find(a=>a.id===selected), run, view, reports);
   tickClocks(Date.parse(run?.clock) || Date.now());
   $('agentNotes').hidden = !!replay;
+  showReply();
 }
+
+function showReply() {
+  const button = $('officeReplies'), quote = $('officeQuote');
+  button.hidden = !!replay || !run || !(run.discussion || run.steps.some(s=>s.mail?.length));
+  const enabled = !button.hidden && button.getAttribute('aria-pressed')==='true';
+  quote.hidden = !enabled;
+  quote.textContent = '';
+  if (!enabled) return;
+  const responses = run.steps.filter(s=>s.role===selected).flatMap(s=>run.discussion
+    ? (s.status==='SUCCEEDED' ? [s.output_text] : []) : (s.mail||[]).map(m=>m.reply));
+  const latest = responses.filter(Boolean).at(-1);
+  const name = looks.find(a=>a.id===selected)?.name || selected;
+  const value = latest ? safe(visibleDiffText(latest)) : 'No reply yet';
+  quote.textContent = (run.simulate?'Simulation · ':'')+name+' · '+value.slice(0,200)+(value.length>200?'…':'');
+}
+$('officeReplies').onclick = function() {
+  this.setAttribute('aria-pressed',String(this.getAttribute('aria-pressed')!=='true'));
+  showReply();
+};
 
 export function update(active, events, quotas, config, profile, offline) {
   if (document.hidden) return;
@@ -127,12 +147,15 @@ export function update(active, events, quotas, config, profile, offline) {
   if (replay) replay.seek = false;
   stale = offline;
   reports = quotas;
+  openComposer.refreshBudget();
   run = active;
   const key = config?.profiles[profile] ? profile : config?.default_profile;
   view = project(run, previewTeam(config,key), events);
   if (changedRun) {
+    $('officeReplies').setAttribute('aria-pressed','false');
     page = 0;
     editor.close();
+    $('officeLibrary').close();
     $('officeCompose').close();
     selectRoom(run?.discussion ? 'links' : 'tasks');
     selected = view.members.find(m => ['DENIED','SETUP_ERROR','FAILED','VERIFY_APPROVAL','PAUSED_QUOTA','RUNNING','REVIEWING','PLANNING'].includes(m.state))?.id;
@@ -144,7 +167,8 @@ export function update(active, events, quotas, config, profile, offline) {
   $('officeReplay').disabled = stale;
   $('officeAsk').hidden = !!replay || !run?.team?.length;
   $('officeReplan').hidden = $('officeAsk').hidden || !!run?.discussion;
-  $('officeAsk').disabled = $('officeReplan').disabled = stale;
+  $('officeMemory').hidden = $('officeAsk').hidden;
+  $('officeMemory').disabled = $('officeAsk').disabled = $('officeReplan').disabled = stale;
   $('officeStale').hidden = !stale;
   $('officeStale').textContent = 'Connection interrupted. Displayed information may be stale.';
   $('officeMonitor').lastChild.textContent = run ? ' Run monitor' : ' New run';
@@ -189,7 +213,7 @@ setupEditor(()=>{
   const agent = view?.members.find(m=>m.id===selected);
   return agent && {agent, look:looks.find(a=>a.id===selected)};
 },()=>render());
-compose(()=>({run,selected,looks}), async next=>{
+const openComposer = compose(()=>({run,selected,looks,reports}), async next=>{
   upsertRunSummary(next);
   await selectRun(next.id);
 });
@@ -266,6 +290,7 @@ export function hide() {
   clearInterval(clock);
   endReplay(false);
   editor.close();
+  $('officeLibrary').close();
   $('officeCompose').close();
   document.removeEventListener('visibilitychange', visibility);
   reduced.removeEventListener('change', motion);

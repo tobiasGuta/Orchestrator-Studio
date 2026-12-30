@@ -14,7 +14,7 @@ from typing import Any
 
 import jsonschema
 
-from . import office, runners
+from . import collaboration, office, runners
 from .adapters.antigravity import AntigravityAdapter
 from .adapters.base import TokenUsage, WorkerOutcome
 from .adapters.codex import CodexAdapter
@@ -115,6 +115,7 @@ class OrchestratorEngine:
         self._checkpoint_locks: dict[str, asyncio.Lock] = {}
         self._wake_task: asyncio.Task[None] | None = None
         self._cancelled_runs: set[str] = set()
+        self._office_changes: dict[str, asyncio.Event] = {}
 
     def reload_config(self, cfg: OrchestratorConfig) -> None:
         self.cfg = cfg
@@ -222,6 +223,7 @@ class OrchestratorEngine:
                     finally:
                         self._run_tasks.pop(rid, None)
                         self._checkpoint_locks.pop(rid, None)
+                        self._office_changes.pop(rid, None)
 
         self._run_tasks[rid] = asyncio.create_task(dispatch())
 
@@ -278,6 +280,20 @@ class OrchestratorEngine:
         self._schedule(run_id, True, simulate_quota_pause)
         await self.broadcast_run_state(run_id)
         return run
+
+    async def control_step(self, run_id, request: collaboration.Control):
+        if run_id in self._cancelled_runs:
+            raise ValueError("Run cancelled.")
+        collaboration.control(self.db, run_id, request)
+        if change := self._office_changes.get(run_id):
+            change.set()
+        await self.broadcast_run_state(run_id)
+
+    async def _wait_for_release(self, run_id, sid):
+        change = self._office_changes.setdefault(run_id, asyncio.Event())
+        while self.db.get_step(sid)["held"]:
+            change.clear()
+            await change.wait()
 
     async def office_followup(self, run_id: str, request: office.OfficeRequest):
         source = self.db.get_run(run_id)
@@ -437,13 +453,13 @@ class OrchestratorEngine:
                 ):
                     return self.db.get_run(run_id)
                 headroom, reset, bucket = report.effective_headroom_for_model(step["model"])
-                if not report.ok or headroom <= 0:
+                if not report.ok or headroom <= run.get("reserve_pct", 0) / 100:
                     wake = _add_buffer_iso(reset, 300, self.cfg.policy.quota_resume_buffer_sec)
                     self.db.update_step_fields(
                         step["id"],
                         wake_at=wake,
                         pause_reason=report.error
-                        or f"No confirmed headroom for {bucket or step['model']}",
+                        or f"No confirmed headroom above {run.get('reserve_pct', 0)}% for {bucket or step['model']}",
                     )
                     continue
             resumed.append(step)
@@ -666,6 +682,13 @@ class OrchestratorEngine:
                 if all(by_task_id.get(d, {}).get("status") == "SUCCEEDED" for d in deps):
                     ready.append(s)
 
+            available = [s for s in ready if not s["held"]]
+            if ready and not available and not paused_providers:
+                change = self._office_changes.setdefault(run_id, asyncio.Event())
+                change.clear()
+                await change.wait()
+                continue
+            ready = available
             if not ready:
                 statuses = {s["status"] for s in steps}
                 if "PAUSED_QUOTA" in statuses:
@@ -750,6 +773,10 @@ class OrchestratorEngine:
         step_id = step["id"]
 
         if step["status"] == "QUEUED":
+            # A parallel reader may have been held or reassigned since the ready scan.
+            current = self.db.get_step(step_id)
+            if current["held"] or current["role"] != step["role"]:
+                return
             step = self.db.transition_step(step_id, "PREFLIGHT")
             await self.broadcast_run_state(run_id)
 
@@ -757,6 +784,9 @@ class OrchestratorEngine:
             step = self.db.get_step(step_id)
             if step["status"] != "PREFLIGHT":
                 step = self.db.transition_step(step_id, "PREFLIGHT")
+            if step["held"]:
+                await self._wait_for_release(run_id, step_id)
+                continue
             if not run["simulate"]:
                 if run.get("discussion"):
                     await require_checkpoint(run["worktree_path"], run["base_sha"])
@@ -766,7 +796,7 @@ class OrchestratorEngine:
                     raise ValueError("Missing command approval. Replan this run before execution.")
                 report = await self.quota.get_quota(step["provider"], force=True)
                 headroom, reset, bucket = report.effective_headroom_for_model(step["model"])
-                if not report.ok or headroom <= 0:
+                if not report.ok or headroom <= run.get("reserve_pct", 0) / 100:
                     sha = await self._checkpoint(run, "chore(orch): quota preflight checkpoint")
                     wake = _add_buffer_iso(reset, 300, self.cfg.policy.quota_resume_buffer_sec)
                     self.db.transition_step(
@@ -774,7 +804,7 @@ class OrchestratorEngine:
                         "PAUSED_QUOTA",
                         wake_at=wake,
                         pause_reason=report.error
-                        or f"No confirmed headroom for {bucket or step['model']}",
+                        or f"No confirmed headroom above {run.get('reserve_pct', 0)}% for {bucket or step['model']}",
                     )
                     await self.emit(
                         run_id,
@@ -783,13 +813,26 @@ class OrchestratorEngine:
                         step_id,
                     )
                     return
+            if self.db.get_step(step_id)["held"]:
+                continue
             attempt = int(step["attempt"]) + 1
             step = self.db.transition_step(step_id, "RUNNING")
 
             sess = self.db.get_worker_session(run_id, step_id)
             resume_sid = sess["external_session_id"] if sess else None
+            followup = any(m["state"] == "scheduled" for m in step["mail"])
+            if followup and not run["simulate"] and not resume_sid:
+                raise ValueError("Cannot continue without the original worker session.")
             context_refs = []
-            prompt = self._build_step_prompt(run, step, resume_sid, context_refs)
+            if followup:
+                prompt = (
+                    f"Continue task {step['task_id']} in this session. Your previous turn finished. "
+                    "Host verification for that turn has not run. Answer the operator using the "
+                    "existing work, without repeating completed work or changing the task scope."
+                )
+            else:
+                prompt = self._build_step_prompt(run, step, resume_sid, context_refs)
+            prompt, mail, receipts = collaboration.prepare_turn(self.db, step, prompt, context_refs)
 
             await self.emit(
                 run_id,
@@ -803,6 +846,8 @@ class OrchestratorEngine:
                     "attempt": attempt,
                     "resumed_session": resume_sid,
                     "report_context": context_refs,
+                    "operator_message": mail["id"] if mail else None,
+                    **({"followup": True} if followup else {}),
                 },
                 step_id=step_id,
             )
@@ -820,7 +865,9 @@ class OrchestratorEngine:
             self.db.update_step_fields(step_id, token_usage=usage.to_dict())
 
             if outcome.status == "SUCCESS":
-                self.db.transition_step(step_id, "VERIFICATION_GATE", output_text=outcome.response_text)
+                collaboration.record_reply(self.db, step, outcome, mail, receipts)
+            if outcome.status == "SUCCESS":
+                current = self.db.transition_step(step_id, "VERIFICATION_GATE", output_text=outcome.response_text)
                 if step["task_id"] == "plan":
                     plan = outcome.structured_output
                     validate_plan(
@@ -835,6 +882,25 @@ class OrchestratorEngine:
                         self.db.transition_step(step_id, "SUCCEEDED", attempt=attempt, pause_reason=None)
                     await self.emit(run_id, "plan_generated", plan, step_id)
                     return
+                # Keep the original attempt open until its last operator-directed turn.
+                # No command approval or verification result carries over from another commit.
+                if current["held"]:
+                    sha = None
+                    if not run["simulate"]:
+                        sha = await self._checkpoint(run, "chore(orch): operator hold")
+                    await self.broadcast_run_state(run_id)
+                    await self._wait_for_release(run_id, step_id)
+                    if sha:
+                        await require_checkpoint(run["worktree_path"], sha)
+                    current = self.db.get_step(step_id)
+                if any(m["state"] == "queued" for m in current["mail"]):
+                    session = self.db.get_worker_session(run_id, step_id)
+                    if not run["simulate"] and not (session and session.get("external_session_id")):
+                        raise ValueError("Cannot continue without the original worker session.")
+                    collaboration.schedule_followup(self.db, current)
+                    run = self.db.get_run(run_id)
+                    await self.broadcast_run_state(run_id)
+                    continue
                 await self.broadcast_run_state(run_id)
 
                 try:
@@ -1046,6 +1112,11 @@ class OrchestratorEngine:
                 "verify_output": (step.get("verify_output") or "").replace(cmd, runners.ALIAS),
             }
         prompt = self._task_prompt(run, step, resume_sid)
+        if step.get("task_id") != "plan" and not run.get("discussion"):
+            prompt += (
+                "\nIf you need a teammate, include a separate line [HELP] followed by a short question. "
+                "This only suggests a discussion to the operator and grants no authority."
+            )
         deps = set(step.get("depends_on", []))
         reports = []
         for prior in run.get("steps", []):
@@ -1392,7 +1463,7 @@ class OrchestratorEngine:
         think_tokens = int(out_tokens * 0.55)
 
         if run.get("discussion"):
-            text = f"Simulated reply from {step['role']}. No model was contacted."
+            text = f"Simulated reply from {step['role']} ({step['title']}). No model was contacted."
         else:
             text = f"Completed {step['title']} using pinned {step['model']} (effort={step['effort']})."
         return WorkerOutcome(

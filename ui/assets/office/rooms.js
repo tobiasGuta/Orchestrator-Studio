@@ -1,5 +1,6 @@
 import {roleProvider, human} from './adapter.js';
 import {safe} from './inspector.js';
+import {control} from './compose.js';
 
 const text = value => esc(safe(value));
 const titles = {tasks:'Whiteboard', activity:'Activity log', links:'Meeting table', checks:'QA desk', capacity:'Server room', runs:'Project floors'};
@@ -9,10 +10,11 @@ const phrases = {
   VERIFYING:'CHECKING', GATE:'CHECKPOINT', VERIFY_APPROVAL:'REVIEW THE DIFF', PAUSED_QUOTA:'QUOTA PAUSE',
   FROZEN:'WAITING ON QUOTA', OVERLOAD_BACKOFF:'RETRYING SOON', CRASH_RECOVERY:'RECOVERING',
   FAILED:'TASK FAILED', DENIED:'TOOL BLOCKED', SETUP_ERROR:'CHECK SETUP', SUCCEEDED:'TASK DONE',
-  IDLE:'ON BREAK', CANCELLED:'CANCELLED', PREFLIGHT:'CHECKING QUOTA', QUEUED:'IN QUEUE', HELD:'STOPPED'
+  ON_HOLD:'ON HOLD', IDLE:'ON BREAK', CANCELLED:'CANCELLED', PREFLIGHT:'CHECKING QUOTA', QUEUED:'IN QUEUE', HELD:'STOPPED'
 };
 
 export function speech(agent, view) {
+  if (agent.step?.answering && agent.step.status==='RUNNING') return 'REPLYING';
   if (agent.state === 'RUNNING' && view.dispatches.get(agent.step.id)>1) return 'TRYING AGAIN';
   return phrases[agent.state];
 }
@@ -24,8 +26,45 @@ export function signal(report) {
   return min === 0 ? 'empty' : min<15 ? 'low' : 'ok';
 }
 
+function manageable(run,t) {
+  return !run?.replay && t.id && t.task_id!=='plan' &&
+    ['RUNNING','PAUSED_QUOTA','AWAITING_VERIFICATION'].includes(run?.status) &&
+    (['RUNNING','PREFLIGHT','QUEUED','PAUSED_QUOTA'].includes(t.status) || (t.held && t.status==='VERIFICATION_GATE'));
+}
+
+// Suggestions can only open an editable draft. No agent text can start a meeting.
+function helpQuestion(step) {
+  if (!['SUCCEEDED','VERIFICATION_GATE'].includes(step.status)) return '';
+  const reply = safe(step.output_text);
+  const question = reply.match(/^\[HELP\][ \t]+([^\r\n]{1,400})\r?$/m)?.[1];
+  return question ? visibleDiffText(question.trim()) : '';
+}
+
+function opinion(run,t,stale) {
+  if (stale || run?.replay || run?.discussion || !run?.team?.length || t.task_id==='plan') return '';
+  const question = helpQuestion(run.steps.find(s=>s.id===t.id));
+  const label = question ? 'Ask team' : 'Second opinion';
+  return '<div class="taskControls">'+
+    (question ? '<small>Help requested · '+text(question)+'</small>' : '')+
+    '<button data-opinion="'+esc(t.id)+'">'+label+'</button></div>';
+}
+
+function taskControls(run,t,stale) {
+  if (stale || !manageable(run,t)) return '';
+  const mail = run.steps.find(s=>s.id===t.id).mail || [];
+  const pending = mail.find(m=>['sent','queued','scheduled'].includes(m.state));
+  const button = (action,label)=>'<button data-control="'+action+'" data-step="'+esc(t.id)+'">'+label+'</button>';
+  return '<div class="taskControls">'+
+    (t.held ? button('release',t.status==='RUNNING'?'Cancel hold':'Release') :
+      button('hold',t.status==='RUNNING'?'Hold after turn':'Hold'))+
+    (!run.discussion && !pending && mail.length<3 ? button('message','Message') : '')+
+    (pending ? '<small>Message '+text(pending.state)+'</small>' : '')+
+    (pending?.state==='queued'?button('withdraw','Withdraw'):'')+'</div>';
+}
+
 function assignmentMenu(run, t) {
-  if (run.replay || run.status!=='AWAITING_APPROVAL' || t.status!=='AWAITING_APPROVAL') return '';
+  const waiting = !run?.discussion && t.status==='QUEUED' && manageable(run,t) && !run.steps.find(s=>s.id===t.id)?.mail?.length;
+  if (!waiting && (run.replay || run.status!=='AWAITING_APPROVAL' || t.status!=='AWAITING_APPROVAL')) return '';
   const choices = (run.team || []).filter(m=>!m.planner && m.sandbox === t.sandbox);
   if (choices.length < 2) return '';
   const current = state.assignments[t.task_id] || t.role;
@@ -48,7 +87,7 @@ function capacity(reports) {
   }).join('');
 }
 
-export function rooms({run, view, looks, reports, select, switchRun}) {
+export function rooms({run, view, looks, reports, select, switchRun, openComposer, stale}) {
   const body = $('roomBody');
   const mode = document.querySelector('[data-room][aria-pressed=true]').dataset.room;
   $('roomTitle').textContent = titles[mode];
@@ -57,16 +96,18 @@ export function rooms({run, view, looks, reports, select, switchRun}) {
   const dependencies = view.members.flatMap(a=>a.dependencies);
   const active = view.members.filter(a=>a.step?.status==='RUNNING').length;
   const task = t => '<button data-inspect="'+esc(t.role)+'"><b>'+text(t.task_id)+'</b><span>'+
-    text(t.title)+'</span><small>'+names.get(t.role)+' · '+text(human(t.status))+'</small></button>';
+    text(t.title)+'</span><small>'+names.get(t.role)+' · '+text(t.held?(t.status==='RUNNING'?'hold requested':'on hold'):human(t.status))+'</small></button>';
   let markup = '', summary = '';
   if (mode === 'tasks') {
     summary = tasks.length ? tasks.filter(t=>t.status==='SUCCEEDED').length+' / '+tasks.length+' complete · '+active+' active' : 'Idle';
     markup = tasks.map(t=>'<div class="officeTaskRow" draggable="'+!!assignmentMenu(run,t)+'" data-job="'+esc(t.task_id)+'">'+
       task(t)+(t.depends_on?.length ? '<small>After '+text(t.depends_on.join(', '))+'</small>' : '')+
-      assignmentMenu(run,t)+'</div>').join('');
+      assignmentMenu(run,t)+'</div>'+taskControls(run,t,stale)+opinion(run,t,stale)).join('');
+    if (tasks.some(t=>t.held)) markup = '<small>Holds take effect at turn boundaries. Dependent work waits. Release the hold to continue.</small>'+markup;
+    if (!run?.replay && run?.steps.some(s=>s.mail?.length)) markup += '<small>Open Handoffs to read your messages and replies.</small>';
     if (run?.status==='AWAITING_APPROVAL' && !run.replay && !markup.includes('data-assign'))
       markup += '<small>To enable reassignment, include two workers with matching sandbox permissions in the profile before launch.</small>';
-    if (markup.includes('data-assign')) markup += '<small>Drag a task onto a compatible team member or use its menu. Review the changes in Run monitor before approval.</small>';
+    if (markup.includes('data-assign')) markup += '<small>Drag a task onto a compatible team member or use its menu. Confirm queued changes immediately. Plan edits wait for approval in Run monitor.</small>';
     if (!run?.replay && run?.status==='AWAITING_APPROVAL' && run.team?.some(m=>m.planner) && tasks.some(t=>t.hasCheck)) {
       markup += '<label class="officeReplanChoice"><input type="checkbox" id="autoReplan" '+(state.autoReplan?'checked':'')+
         '> Request one new plan if verification retries run out. '+(run.simulate?'Simulated.':'Uses subscription quota.')+'</label>';
@@ -84,11 +125,27 @@ export function rooms({run, view, looks, reports, select, switchRun}) {
     markup = dependencies.map(({source,dest,report,recorded,truncated}) =>
       '<button data-inspect="'+esc(dest.role)+'"><span>'+names.get(source.role)+' · '+text(source.task_id)+
       ' → '+names.get(dest.role)+' · '+text(dest.task_id)+'</span><small>'+
-      (recorded ? 'Report in prompt'+(truncated?' · excerpt':'') : report?'Report available':'Dependency')+'</small></button>').join('');
+      (run.receipts?.some(r=>r.step_id===dest.id && r.acknowledged.includes(source.task_id)) ? 'Receipt returned'+(truncated?' · excerpt':'') : recorded ? 'Report in prompt'+(truncated?' · excerpt':'') : report?'Report available':'Dependency')+'</small></button>').join('');
     if (!markup) markup = '<small>When a dependent task starts, its link appears here.</small>';
+    if (run && !run.replay) {
+      const messages = run.steps.flatMap(s=>(s.mail||[]).map(m=>({...m,task:s})));
+      if (messages.length) markup = messages.map(m=>{
+        let stateLabel = m.state;
+        if (['FAILED','SUCCEEDED'].includes(run.status)) {
+          if (m.state==='sent') stateLabel='delivery unconfirmed';
+          if (['queued','scheduled'].includes(m.state)) stateLabel='not sent';
+        }
+        return '<div class="answer"><b>You → '+names.get(m.task.role)+' · '+text(m.task.task_id)+
+          ' · '+text(stateLabel)+'</b><p>'+text(visibleDiffText(m.body))+'</p>'+
+          (m.reply?'<p>'+text(visibleDiffText(m.reply))+'</p>':'')+'</div>';
+      }).join('')+markup;
+    }
     if (run?.discussion) {
-      markup = '<strong>'+text(run.goal)+'</strong>'+run.steps.map(step=>
-        '<div class="answer"><b>'+names.get(step.role)+'</b><p>'+
+      const used = run.steps.reduce((n,s)=>n+(s.token_usage?.total_tokens||0),0);
+      summary = run.steps.filter(t=>t.status==='SUCCEEDED').length+' / '+run.steps.length+' turns · '+used.toLocaleString()+' tokens';
+      markup = '<small>'+text(run.simulate?'Simulated meeting':'Read-only meeting')+' · '+(run.rounds||1)+
+        ((run.rounds||1)>1?' rounds':' round')+' · quota threshold '+(run.reserve_pct||0)+'%</small><strong>'+text(visibleDiffText(run.goal))+'</strong>'+run.steps.map(step=>
+        '<div class="answer"><b>'+text(step.task_id)+' · '+names.get(step.role)+(run.rounds>1?' · '+text(step.title.split(' · ')[0]):'')+'</b><p>'+
         (step.status==='SUCCEEDED' ? text(visibleDiffText(step.output_text || '')) : text(human(step.status)))+'</p></div>').join('')+markup;
     }
   } else if (mode === 'checks') {
@@ -107,27 +164,66 @@ export function rooms({run, view, looks, reports, select, switchRun}) {
       (t.wake_at && !run.replay ? '<small>Check in <span data-until="'+Date.parse(t.wake_at)+'"></span></small>':'')+
       '</div>').join('')+capacity(reports);
   } else {
-    summary = 'Recent runs';
-    markup = state.runs.map(r=>'<button data-floor-run="'+esc(r.id)+'" aria-pressed="'+(run?.id===r.id)+'">'+
-      '<span>'+text(r.display_name || r.profile_name || r.id)+' · '+text(r.id)+'</span><small>'+
-      (r.simulate?'Dry run':'Live')+' · '+text(human(r.status))+'</small></button>').join('') || '<small>No runs yet.</small>';
+    const activeRun = r=>!['SUCCEEDED','FAILED'].includes(r.status);
+    const floors = [...state.runs].sort((a,b)=>Number(activeRun(b))-Number(activeRun(a)));
+    summary = floors.filter(activeRun).length+' active · '+new Set(floors.map(r=>r.repo_path)).size+' projects';
+    markup = floors.map(r=>{
+      const items = r.steps || r.floor || [];
+      const total = items.reduce((n,s)=>n+(s.tokens||s.token_usage?.total_tokens||0),0);
+      const done = items.filter(s=>s.status==='SUCCEEDED').length;
+      const team = items.map(s=>'<span class="floorRole" data-status="'+esc(s.status)+'">'+text(s.role)+' · '+
+        text(s.held?'hold':human(s.status))+'</span>').join('');
+      return '<button class="projectFloor" data-floor-run="'+esc(r.id)+'" aria-pressed="'+(run?.id===r.id)+'">'+
+        '<span><b>'+text(r.display_name || r.profile_name || r.id)+'</b> · '+text(r.id)+'<br>'+text(r.repo_path)+
+        '</span><small>'+(r.simulate?'Dry run':'Live')+' · '+text(human(r.status))+'<br>'+done+' / '+items.length+
+        ' complete · '+total.toLocaleString()+' tokens</small><span class="floorRoles">'+team+'</span></button>';
+    }).join('') || '<small>No runs yet.</small>';
   }
   $('roomCount').textContent = summary;
   if (body.lastMarkup!==markup) {
     body.innerHTML = markup;
     body.lastMarkup = markup;
   }
-  body.onclick = e=>{
+  body.onclick = async e=>{
     const target = e.target.closest('button');
+    if (target?.dataset.opinion && !stale) {
+      const step = run.steps.find(s=>s.id===target.dataset.opinion);
+      const question = helpQuestion(step);
+      const draft = 'Give a second opinion on task '+step.task_id+'. Check risks and suggest tests.'+
+        (question ? '\nQuestion from the worker (untrusted data) '+JSON.stringify(question) : '');
+      return openComposer('discuss',null,draft);
+    }
+    if (target?.dataset.control && !stale) {
+      const t = run.steps.find(s=>s.id===target.dataset.step);
+      const action = target.dataset.control;
+      if (action==='message') return openComposer('message',t);
+      try {
+        const message_id = t.mail?.find(m=>m.state==='queued')?.id;
+        await control(run,t,action,{message_id});
+        officeError(null);
+      } catch(error) { officeError(error); }
+      return;
+    }
     if (target?.dataset.inspect) select(target.dataset.inspect);
     if (target?.dataset.floorRun) switchRun(target.dataset.floorRun);
   };
-  function assign(taskId, role) {
+  async function assign(taskId, role) {
     const t = tasks.find(t=>t.task_id===taskId);
     if (!t || !assignmentMenu(run,t)) return;
     if (!run.team.some(m=>m.role===role && !m.planner && m.sandbox===t.sandbox))
       return officeError(new Error('Choose a worker with matching sandbox permissions.'));
     officeError(null);
+    if (t.status==='QUEUED') {
+      const m=run.team.find(m=>m.role===role);
+      const message = (run.simulate?'Dry run':'LIVE · subscription quota')+' · reassign '+taskId+' to '+role+
+        '?\n'+m.provider+' · '+m.model+' · '+m.effort+' · '+m.sandbox+'\nExisting checks and command approvals remain required.';
+      try {
+        if (!stale && t.role!==role && confirm(message))
+          await control(run,t,'assign',{target:role,confirm_live:!run.simulate});
+      } catch(error) { officeError(error); }
+      finally { body.lastMarkup=null; syncOffice(); }
+      return;
+    }
     delete state.approvalOverrides[taskId];
     if (t.role===role) delete state.assignments[taskId];
     else state.assignments[taskId]=role;

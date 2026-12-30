@@ -47,13 +47,18 @@ Paths below include `/api`. Replace `{id}` with the run ID.
 | `GET /api/config` | Parsed `config`, raw `yaml`, model catalog and provider models. |
 | `PUT /api/config` | Send the complete edited `config` object directly. Keep server, providers and version unchanged. If GET returns `revision`, send it unchanged in `If-Match`. |
 | `POST /api/folders` | Send e.g. `{"path":"~"}`. Requires Origin equal to `http://` plus Host. Returns resolved path, parent, repository flag and immediate subdirectories. |
-| `GET /api/runs` | `runs` contains up to 30 newest summaries in creation order, newest first. |
+| `GET /api/runs` | `runs` contains the newest 30 summaries and any older active runs, newest first. Each includes compact task data in `floor`. |
 | `POST /api/runs` | Create a run and return `{"run": ...}`. See launch fields below. |
 | `GET /api/runs/{id}` | `run` with steps, sessions and timeline, plus the latest 300 `events` in ascending order. |
 | `PATCH /api/runs/{id}` | Send `{"name":"Parser review"}`. Returns the updated run. |
 | `DELETE /api/runs/{id}` | Delete terminal history. Returns `{"ok":true}`. Git artifacts remain. |
 | `GET /api/runs/{id}/office` | Returns task milestones in `history` for a finished run. Returns 409 while work is pending. |
 | `POST /api/runs/{id}/office` | Start a separate discussion or plan with the saved team. Returns the new run. See [Agent Office](#agent-office). |
+| `POST /api/runs/{id}/office/control` | Send a task control. Stale or incompatible changes return 409. |
+| `GET /api/runs/{id}/memory` | List project and personal memories in `entries`. |
+| `POST /api/runs/{id}/memory` | Store an operator-written memory. Returns its `id`. |
+| `PUT /api/runs/{id}/memory/{key}?revision=1` | Replace text and category using the current revision. Preserve the scope and role. |
+| `DELETE /api/runs/{id}/memory/{key}?revision=1` | Remove the entry using its current revision. A stale revision returns 409. |
 | `POST /api/runs/{id}/approve` | Approve the plan and command list. Returns the run. |
 | `POST /api/runs/{id}/verify` | Submit the current diff’s `verification` object to run that command once. Stale or reused requests return 409. |
 | `POST /api/runs/{id}/resume` | No body. Recheck paused steps or resume recovered work. Inspect the returned status, which may still be paused. |
@@ -95,10 +100,16 @@ Optional `auto_replan: true` requests one new plan when verification runs out of
 
 The Office uses the dashboard’s authenticated connection. Character settings and notebooks stay in browser storage by role ID. Only text the operator inserts in a submitted message leaves the browser. Replay uses recorded task boundaries and the saved run details. It omits tool arguments, raw output and prompts from the history endpoint. Older runs can lack some boundaries.
 
-A follow-up uses the source run’s repository, simulation flag and saved profile. It starts from the current committed checkout, separate from pending worktree edits. A live follow-up requires `"confirm_live": true`. Messages must have 1 to 4000 characters. Both actions share a summary of the source goal and tasks with the new run. The original keeps its own history.
+A follow-up uses the source run’s repository, simulation flag and saved profile. It starts from the current committed checkout, separate from pending worktree edits. A live follow-up requires `"confirm_live": true`. Messages must have 1 to 4000 characters. Both actions share a summary of the original project goal and source tasks with the new run. The original keeps its own history.
 
 - Send `{"action":"discuss","message":"Which tests cover this?","roles":["planner","implementation"]}` to request read-only replies in order from one to eight distinct team members. Replies are stored in the new run. Later participants receive bounded excerpts of successful replies as untrusted data. Discussions have no host verification or merge action.
 - Send `{"action":"replan","message":"Split the migration into smaller tasks."}` on a project run to ask its planner for a fresh plan. Execution requires approval.
+
+Discussions accept `rounds` (1 or 2, at most eight planned turns) and `reserve_pct` (integer 0–90, default 0). Replans accept `strategy` (`adapt`, `split` or `review`). See [Agent Office collaboration](collaboration.md) for quota behavior, provider references and sharing rules.
+
+Task controls require the full step ID and current role. Send `{"step_id":"r:t1","role":"research","action":"message","message":"Explain the risk"}`. Other actions are `hold`, `release`, `withdraw` with `message_id`, and `assign` with a target role in `target`. Live messages and assignments require `confirm_live: true`. Read `steps[].held`, `steps[].mail` and `receipts` from the run.
+
+A memory body looks like `{"scope":"role","role":"research","category":"lesson","text":"Check the fixture versions."}`. For `project` or `personal` scope omit the role. Categories are `preference`, `fact`, `lesson` and `decision`. Text is limited to 2000 characters.
 
 ## Verify a checkpoint
 
@@ -110,7 +121,7 @@ Connect to `ws://127.0.0.1:8765/ws` from Studio with Origin `http://127.0.0.1:87
 
 | Message `type` | Data |
 | --- | --- |
-| `hello` | `runs` with up to 15 recent summaries |
+| `hello` | `runs` with up to 15 recent summaries and any older active runs |
 | `run_state` | Updated `run` object |
 | `event` | `event` with `id`, `run_id`, nullable `step_id`, `kind`, `payload` and UTC `created_at` |
 | `quota_update` | `quotas` with report success, error and bucket data. Sent after a quota POST and every 30 seconds while connected. Periodic checks bypass the cache and do not store snapshots. |

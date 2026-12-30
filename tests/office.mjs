@@ -109,6 +109,13 @@ assert.equal(recorded.steps.at(-1).status,'SUCCEEDED');
 const stats = taskStats(replayAt(10).tasks,log,false,Date.parse(when(10)));
 assert.deepEqual([stats.elapsed,stats.retries,stats.checks,stats.failed,stats.hit],[4000,1,2,1,'50.0%']);
 
+const followupStats = taskStats([writer],[
+  {step_id:writer.id,kind:'step_dispatched',created_at:when(1)},
+  {step_id:writer.id,kind:'step_dispatched',created_at:when(3),followup:true},
+  {step_id:writer.id,kind:'step_succeeded',created_at:when(5)}
+],false,Date.parse(when(6)));
+assert.deepEqual([followupStats.elapsed,followupStats.retries],[4000,0]);
+
 // Character settings accept data only. There is no scripting or HTML in pose sequences.
 globalThis.document = {createElement: () => ({})};
 const {dress, idlePose} = await import('../ui/assets/office/appearance.js');
@@ -126,3 +133,9 @@ const speakers = project({id:'chat',steps:[],team:[
 ]}).members;
 assert.deepEqual(speakers.map((a,i)=>dress(a,i,[0,0,0]).name),['Devon','Ada']);
 assert.ok(speakers.every(a=>a.member.sandbox==='read-only' && !a.member.planner));
+
+const withFollowup = project({...run,timeline:[
+  {kind:'step_dispatched', step_id:writer.id,report_context:[{task:'a',truncated:true}]},
+  {kind:'step_dispatched', step_id:writer.id,report_context:[],followup:true}
+]});
+assert.ok(withFollowup.members.find(m=>m.id==='writer').dependencies[0].truncated);

@@ -86,8 +86,11 @@ export function taskStats(tasks, timeline, simulated, now) {
     if (!ids.has(e.step_id)) continue;
     const time = Date.parse(e.created_at);
     if (e.kind === 'step_dispatched') {
-      attempts++;
-      if (Number.isFinite(time)) open.set(e.step_id,time);
+      if (!e.followup) attempts++;
+      if (Number.isFinite(time)) {
+        if (open.has(e.step_id)) elapsed += Math.max(0,time-open.get(e.step_id));
+        open.set(e.step_id,time);
+      }
     }
     if (e.kind === 'verification_result' && tasks.some(t=>t.id === e.step_id && t.hasCheck)) {
       checks++;
