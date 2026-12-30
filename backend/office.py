@@ -92,7 +92,7 @@ def prepare_followup(run, profile, request: OfficeRequest):
         "id": profile["id"], "name": "Office discussion", "planner": None,
         "roles": members, "workers": roles, "source_run": run["id"],
         "discussion": True, "context": context, "project_goal": original,
-        "rounds": request.rounds, "reserve_pct": request.reserve_pct,
+        "rounds": request.rounds, "reserve_pct": max(request.reserve_pct, run.get("reserve_pct", 0)),
     }
     return snapshot, request.message
 

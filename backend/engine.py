@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import datetime
 import graphlib
 import hashlib
@@ -15,6 +16,7 @@ from typing import Any
 import jsonschema
 
 from . import collaboration, office, runners
+from .adapters import steering
 from .adapters.antigravity import AntigravityAdapter
 from .adapters.base import TokenUsage, WorkerOutcome
 from .adapters.codex import CodexAdapter
@@ -116,6 +118,34 @@ class OrchestratorEngine:
         self._wake_task: asyncio.Task[None] | None = None
         self._cancelled_runs: set[str] = set()
         self._office_changes: dict[str, asyncio.Event] = {}
+        self._slots = {p: asyncio.Lock() for p in ("openai", "antigravity")}
+        self._waiting: set[str] = set()
+
+    def public_run(self, rid):
+        run = self.db.get_run(rid)
+        if run:
+            for step in run["steps"]:
+                step["waiting_provider"] = step["id"] in self._waiting
+                step["steer_token"] = self.codex.steer_token(step["id"])
+        return run
+
+    @asynccontextmanager
+    async def _provider_turn(self, run, step):
+        """FIFO across projects, from fresh quota check through the single CLI turn."""
+        if run["simulate"]:
+            yield
+            return
+        sid = step["id"]
+        slot = self._slots[step["provider"]]
+        try:
+            if slot.locked():
+                self._waiting.add(sid)
+                await self.broadcast_run_state(run["id"])
+            async with slot:
+                self._waiting.discard(sid)
+                yield
+        finally:
+            self._waiting.discard(sid)
 
     def reload_config(self, cfg: OrchestratorConfig) -> None:
         self.cfg = cfg
@@ -134,7 +164,7 @@ class OrchestratorEngine:
         await self.broadcast({"type": "event", "event": ev})
 
     async def broadcast_run_state(self, run_id: str) -> None:
-        run = self.db.get_run(run_id)
+        run = self.public_run(run_id)
         if run:
             await self.broadcast({"type": "run_state", "run": run})
 
@@ -258,6 +288,8 @@ class OrchestratorEngine:
         profile: str | None = None,
         *,
         snapshot: dict | None = None,
+        steering: bool = False,
+        reserve_pct: int = 0,
     ) -> dict[str, Any]:
         run_id = f"run-{uuid.uuid4().hex[:8]}"
         req_app = self.cfg.policy.require_plan_approval if require_approval is None else require_approval
@@ -275,7 +307,9 @@ class OrchestratorEngine:
             goal=goal,
             simulate=simulate,
             require_approval=req_app,
-            profile=snapshot if snapshot is not None else self.cfg.snapshot(profile),
+            profile=snapshot if snapshot is not None else {
+                **self.cfg.snapshot(profile), "steering": steering and not simulate, "reserve_pct": reserve_pct,
+            },
         )
         self._schedule(run_id, True, simulate_quota_pause)
         await self.broadcast_run_state(run_id)
@@ -284,7 +318,20 @@ class OrchestratorEngine:
     async def control_step(self, run_id, request: collaboration.Control):
         if run_id in self._cancelled_runs:
             raise ValueError("Run cancelled.")
-        collaboration.control(self.db, run_id, request)
+        # Bind to the exact displayed turn before yielding to the stream reader.
+        if request.action == "steer":
+            active = self.codex.active_turns.get(request.step_id)
+            if not active or not active.token or request.turn_token != active.token:
+                raise ValueError("This turn has ended or changed. Refresh before sending.")
+            mid = collaboration.control(self.db, run_id, request)
+            try:
+                active.send(mid, request.message.strip())
+            except (OSError, RuntimeError, ValueError) as exc:
+                with self.db.tx() as conn:
+                    conn.execute("UPDATE office_messages SET state='unconfirmed' WHERE id=?", (mid,))
+                raise ValueError("Steering delivery unconfirmed. Check Handoffs.") from exc
+        else:
+            collaboration.control(self.db, run_id, request)
         if change := self._office_changes.get(run_id):
             change.set()
         await self.broadcast_run_state(run_id)
@@ -458,7 +505,7 @@ class OrchestratorEngine:
                     self.db.update_step_fields(
                         step["id"],
                         wake_at=wake,
-                        pause_reason=report.error
+                        pause_reason=report.blocked or report.error
                         or f"No confirmed headroom above {run.get('reserve_pct', 0)}% for {bucket or step['model']}",
                     )
                     continue
@@ -787,77 +834,80 @@ class OrchestratorEngine:
             if step["held"]:
                 await self._wait_for_release(run_id, step_id)
                 continue
-            if not run["simulate"]:
-                if run.get("discussion"):
-                    await require_checkpoint(run["worktree_path"], run["base_sha"])
-                if step["verify_cmd"] and not self.db.command_approved(
-                    run_id, step_id, step["verify_cmd"]
-                ):
-                    raise ValueError("Missing command approval. Replan this run before execution.")
-                report = await self.quota.get_quota(step["provider"], force=True)
-                headroom, reset, bucket = report.effective_headroom_for_model(step["model"])
-                if not report.ok or headroom <= run.get("reserve_pct", 0) / 100:
-                    sha = await self._checkpoint(run, "chore(orch): quota preflight checkpoint")
-                    wake = _add_buffer_iso(reset, 300, self.cfg.policy.quota_resume_buffer_sec)
-                    self.db.transition_step(
-                        step_id,
-                        "PAUSED_QUOTA",
-                        wake_at=wake,
-                        pause_reason=report.error
-                        or f"No confirmed headroom above {run.get('reserve_pct', 0)}% for {bucket or step['model']}",
-                    )
-                    await self.emit(
-                        run_id,
-                        "paused_quota",
-                        dict(bucket=bucket, wake_at=wake, wip_commit_sha=sha),
-                        step_id,
-                    )
-                    return
-            if self.db.get_step(step_id)["held"]:
-                continue
-            attempt = int(step["attempt"]) + 1
-            step = self.db.transition_step(step_id, "RUNNING")
+            async with self._provider_turn(run, step):
+                if self.db.get_step(step_id)["held"]:
+                    continue
+                if not run["simulate"]:
+                    if run.get("discussion"):
+                        await require_checkpoint(run["worktree_path"], run["base_sha"])
+                    if step["verify_cmd"] and not self.db.command_approved(
+                        run_id, step_id, step["verify_cmd"]
+                    ):
+                        raise ValueError("Missing command approval. Replan this run before execution.")
+                    report = await self.quota.get_quota(step["provider"], force=True)
+                    headroom, reset, bucket = report.effective_headroom_for_model(step["model"])
+                    if not report.ok or headroom <= run.get("reserve_pct", 0) / 100:
+                        sha = await self._checkpoint(run, "chore(orch): quota preflight checkpoint")
+                        wake = _add_buffer_iso(reset, 300, self.cfg.policy.quota_resume_buffer_sec)
+                        self.db.transition_step(
+                            step_id,
+                            "PAUSED_QUOTA",
+                            wake_at=wake,
+                            pause_reason=report.blocked or report.error
+                            or f"No confirmed headroom above {run.get('reserve_pct', 0)}% for {bucket or step['model']}",
+                        )
+                        await self.emit(
+                            run_id,
+                            "paused_quota",
+                            dict(bucket=bucket, wake_at=wake, wip_commit_sha=sha),
+                            step_id,
+                        )
+                        return
+                if self.db.get_step(step_id)["held"]:
+                    continue
+                attempt = int(step["attempt"]) + 1
+                step = self.db.transition_step(step_id, "RUNNING")
 
-            sess = self.db.get_worker_session(run_id, step_id)
-            resume_sid = sess["external_session_id"] if sess else None
-            followup = any(m["state"] == "scheduled" for m in step["mail"])
-            if followup and not run["simulate"] and not resume_sid:
-                raise ValueError("Cannot continue without the original worker session.")
-            context_refs = []
-            if followup:
-                prompt = (
-                    f"Continue task {step['task_id']} in this session. Your previous turn finished. "
-                    "Host verification for that turn has not run. Answer the operator using the "
-                    "existing work, without repeating completed work or changing the task scope."
+                sess = self.db.get_worker_session(run_id, step_id)
+                resume_sid = sess["external_session_id"] if sess else None
+                followup = any(m["state"] == "scheduled" for m in step["mail"])
+                if followup and not run["simulate"] and not resume_sid:
+                    raise ValueError("Cannot continue without the original worker session.")
+                context_refs = []
+                if followup:
+                    prompt = (
+                        f"Continue task {step['task_id']} in this session. Your previous turn finished. "
+                        "Host verification for that turn has not run. Answer the operator using the "
+                        "existing work, without repeating completed work or changing the task scope."
+                    )
+                else:
+                    prompt = self._build_step_prompt(run, step, resume_sid, context_refs)
+                prompt, mail, receipts = collaboration.prepare_turn(self.db, step, prompt, context_refs)
+
+                await self.emit(
+                    run_id,
+                    "step_dispatched",
+                    {
+                        "task_id": step["task_id"],
+                        "provider": step["provider"],
+                        "model": step["model"],
+                        "effort": step["effort"],
+                        "sandbox": step["sandbox"],
+                        "attempt": attempt,
+                        "resumed_session": resume_sid,
+                        "report_context": context_refs,
+                        "operator_message": mail["id"] if mail else None,
+                        **({"followup": True} if followup else {}),
+                    },
+                    step_id=step_id,
                 )
-            else:
-                prompt = self._build_step_prompt(run, step, resume_sid, context_refs)
-            prompt, mail, receipts = collaboration.prepare_turn(self.db, step, prompt, context_refs)
 
-            await self.emit(
-                run_id,
-                "step_dispatched",
-                {
-                    "task_id": step["task_id"],
-                    "provider": step["provider"],
-                    "model": step["model"],
-                    "effort": step["effort"],
-                    "sandbox": step["sandbox"],
-                    "attempt": attempt,
-                    "resumed_session": resume_sid,
-                    "report_context": context_refs,
-                    "operator_message": mail["id"] if mail else None,
-                    **({"followup": True} if followup else {}),
-                },
-                step_id=step_id,
-            )
-
-            await self.broadcast_run_state(run_id)
-            if run["simulate"]:
-                outcome = await self._run_simulated_worker(run, step, attempt, trigger_sim_pause)
-                trigger_sim_pause = False
-            else:
-                outcome = await self._run_live_worker(run, step, prompt, resume_sid)
+                await self.broadcast_run_state(run_id)
+                if run["simulate"]:
+                    outcome = await self._run_simulated_worker(run, step, attempt, trigger_sim_pause)
+                    trigger_sim_pause = False
+                else:
+                    outcome = await self._run_live_worker(run, step, prompt, resume_sid)
 
             usage = TokenUsage(
                 **{k: step["token_usage"].get(k, 0) + v for k, v in vars(outcome.usage).items()}
@@ -865,6 +915,9 @@ class OrchestratorEngine:
             self.db.update_step_fields(step_id, token_usage=usage.to_dict())
 
             if outcome.status == "SUCCESS":
+                if outcome.steered:
+                    mid, receipts["operator"] = outcome.steered
+                    mail = {"id": mid}
                 collaboration.record_reply(self.db, step, outcome, mail, receipts)
             if outcome.status == "SUCCESS":
                 current = self.db.transition_step(step_id, "VERIFICATION_GATE", output_text=outcome.response_text)
@@ -1198,7 +1251,13 @@ class OrchestratorEngine:
         wt = run["worktree_path"]
 
         async def _on_ev(kind: str, payload: dict[str, Any]) -> None:
+            if kind == "steer_rejected":
+                with self.db.tx() as conn:
+                    conn.execute("UPDATE office_messages SET state='rejected' WHERE id=? AND step_id=?",
+                                 (payload["message_id"], step_id))
             await self.emit(run_id, kind, payload, step_id=step_id)
+            if payload.get("steering") or kind == "steer_rejected":
+                await self.broadcast_run_state(run_id)
 
         async def _on_sid(sid: str, pid: int | None, pgid: int | None) -> None:
             self.db.upsert_worker_session(
@@ -1311,6 +1370,8 @@ class OrchestratorEngine:
                 on_event=_on_ev,
                 on_session_id=_on_sid,
             )
+        if run.get("steering") and not run.get("discussion"):
+            return await steering.execute(self.codex, run, step, prompt, resume_sid, _on_ev, _on_sid)
         return await self.codex.execute_step(
             run_id=run_id,
             step_id=step_id,

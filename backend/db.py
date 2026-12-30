@@ -311,6 +311,7 @@ class StateDB:
                     if slot := profile.get("character_slots", {}).get(member["role"]):
                         member["character_slot"] = slot
                 run["discussion"] = bool(profile.get("discussion"))
+                run["steering"] = bool(profile.get("steering"))
                 run["source_run"] = profile.get("source_run")
                 run["rounds"] = profile.get("rounds", 1)
                 run["reserve_pct"] = profile.get("reserve_pct", 0)
@@ -416,6 +417,8 @@ class StateDB:
             rows = conn.execute(
                 """SELECT runs.*, json_extract(snapshot, '$.id') AS profile,
                           json_extract(snapshot, '$.name') AS profile_name,
+                          json_extract(snapshot, '$.reserve_pct') AS reserve_pct,
+                          json_extract(snapshot, '$.steering') AS steering,
                           json_extract(snapshot, '$.discussion') AS discussion
                    FROM runs LEFT JOIN run_profiles ON run_id=runs.id
                    WHERE runs.id IN (SELECT id FROM runs ORDER BY created_at DESC LIMIT ?)

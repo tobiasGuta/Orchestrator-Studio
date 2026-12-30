@@ -1687,3 +1687,249 @@ def test_scheduled_followup_remains_bound_during_quota_wait(orch, repo):
     step = db.transition_step("r:t1", "RUNNING")
     prompt, mail, _ = collaboration.prepare_turn(db, step, "task", [])
     assert "Why?" in prompt and mail["id"] == withdraw.message_id
+
+
+def codex_limits(allowed=True):
+    group = {
+        "limitId": "codex",
+        "primary": {"usedPercent": 25, "windowDurationMins": 300},
+        "secondary": {"usedPercent": 30, "windowDurationMins": 10080},
+        "spendControlReached": False,
+    }
+    return {"ordinaryUsageAllowed": allowed, "rateLimits": group, "rateLimitsByLimitId": {"codex": group}}
+
+
+@pytest.mark.parametrize("allowed", [False, None, "true", 1, "missing"])
+def test_included_usage_cannot_be_inferred_from_percentages(allowed):
+    payload = codex_limits(allowed)
+    if allowed == "missing":
+        payload.pop("ordinaryUsageAllowed")
+    report = quota.parse_codex_ratelimits_response(payload, chatgpt=True)
+    assert report.blocked and report.effective_headroom_for_model("gpt-6.3-astra")[0] == 0
+    assert report.to_dict()["buckets"][1]["remaining_pct"] == 70
+    assert "raw" not in report.to_dict()
+
+
+def test_codex_auth_and_windows():
+    payload = codex_limits()
+    assert quota.parse_codex_ratelimits_response(payload).blocked
+    assert quota.parse_codex_ratelimits_response(payload, chatgpt=False).blocked
+    def parse():
+        return quota.parse_codex_ratelimits_response(payload, chatgpt=True)
+
+    assert parse().effective_headroom_for_model("gpt-6.3-astra")[0] == .70
+    payload["rateLimitsByLimitId"]["other"] = {"limitId": "other", "primary": {"usedPercent": 100}}
+    assert parse().effective_headroom_for_model("gpt-6.3-astra")[0] == .70
+    payload["rateLimitsByLimitId"]["codex"] = {**payload["rateLimits"], "spendControlReached": True}
+    assert parse().blocked
+    payload["rateLimitsByLimitId"]["codex"] = {**payload["rateLimits"], "secondary": None}
+    assert parse().blocked
+    del payload["rateLimitsByLimitId"]["codex"]
+    assert parse().blocked
+
+
+@pytest.mark.parametrize("auth", ["apiKey", "gcp", "chatgpt"])
+def test_account_checked_before_quota(monkeypatch, auth):
+    program = """
+import json,sys
+def read(method):
+    msg=json.loads(sys.stdin.readline())
+    assert msg["method"]==method and "jsonrpc" not in msg
+    return msg.get("id")
+def send(method,result):
+    print(json.dumps({"id":read(method),"result":result}),flush=True)
+send("initialize",{})
+read("initialized")
+send("account/read",{"account":{"type":AUTH,"email":"not-logged@example.invalid"}})
+if AUTH=="chatgpt":
+    send("account/rateLimits/read",LIMITS)
+""".replace("AUTH", repr(auth)).replace("LIMITS", repr(codex_limits()))
+    fake_cli(monkeypatch, quota, program)
+    q = asyncio.run(quota.probe_codex_quota())
+    assert q.ok == (auth == "chatgpt")
+    assert "not-logged" not in str(q.to_dict())
+
+
+@pytest.mark.parametrize("resume", [None, "saved-thread"])
+def test_isolated_codex_memory_and_pins(resume):
+    args = codex.CodexAdapter(load_config()).build_command(
+        ".", "gpt-6.3-astra", "low", "read-only", resume
+    )
+    pins = args[:args.index("resume")] if resume else args
+    for item in ('model_provider="openai"', 'forced_login_method="chatgpt"', 'approval_policy="never"',
+                 'memories.generate_memories=false', 'memories.use_memories=false',
+                 'memories.dedicated_tools=false', 'model_reasoning_effort="low"'):
+        assert item in pins
+    if not resume:
+        assert "--no-read-memories" in args
+
+
+@pytest.mark.parametrize("final", [True, False])
+def test_progress_is_not_a_codex_report(monkeypatch, repo, final):
+    messages = [("commentary", "checking"), ("partial_answer", "maybe")]
+    if final:
+        messages.append(("final_answer", "final report"))
+    frames = [{"type": "item.completed", "item": {"type": "agent_message", "text": text, "phase": phase}}
+              for phase, text in messages]
+    frames.append({"type": "turn.completed"})
+    output = "\n".join(json.dumps(frame) for frame in frames)
+    fake_cli(monkeypatch, codex, f"import sys;sys.stdin.read();print({output!r})")
+    outcome = asyncio.run(codex.CodexAdapter(load_config()).execute_step(
+        "r", "s", str(repo), "gpt-6.3-astra", "low", "read-only", "test", None, AsyncMock(), AsyncMock()))
+    assert outcome.status == ("SUCCESS" if final else "HARD_ERROR")
+    assert outcome.response_text == ("final report" if final else "")
+
+
+def test_shared_provider_slot_and_fresh_eligibility(orch, repo):
+    async def go():
+        entered, release = asyncio.Event(), asyncio.Event()
+        db = orch.db
+        for rid in ("one", "two"):
+            db.create_run(rid, str(repo), "goal", False, False, profile=orch.cfg.snapshot())
+            await orch._prepare_workspace(db.get_run(rid))
+            orch._insert_plan_steps(rid, [task(role="security_review")], False)
+            db.update_run(rid, status="RUNNING")
+        orch.quota.get_quota.side_effect = [
+            quota.parse_codex_ratelimits_response(codex_limits(a), chatgpt=True) for a in (True,False,None,True,True)
+        ]
+        calls = []
+
+        async def worker(run, *args):
+            calls.append(run["id"])
+            entered.set()
+            await release.wait()
+            return WorkerOutcome("SUCCESS", response_text="OK")
+
+        orch._run_live_worker = worker
+        orch._schedule("one")
+        await asyncio.wait_for(entered.wait(), 4)
+        first = orch._run_tasks["one"]
+        orch._schedule("two")
+        second = orch._run_tasks["two"]
+        for _ in range(200):
+            if orch.public_run("two")["steps"][0]["waiting_provider"]:
+                break
+            await asyncio.sleep(.01)
+        assert orch.public_run("two")["steps"][0]["waiting_provider"]
+        assert orch.quota.get_quota.await_count == 1
+        release.set()
+        await asyncio.gather(first, second)
+        assert calls == ["one"]
+        assert db.get_run("two")["status"] == "PAUSED_QUOTA"
+        await orch.resume_run("two")
+        assert db.get_run("two")["status"] == "PAUSED_QUOTA"
+        await orch.resume_run("two")
+        await orch._run_tasks["two"]
+        assert calls == ["one", "two"]
+        assert not orch._waiting and not orch._slots["openai"].locked()
+    asyncio.run(go())
+
+
+# A stdin-driven Codex App Server stand-in. The test cannot finish the turn
+# until the operator sends a real turn/steer request through Studio.
+STEER_SERVER = r"""
+import sys, json, os, re
+def read(method):
+    msg = json.loads(sys.stdin.readline())
+    assert msg["method"] == method and "jsonrpc" not in msg
+    return msg["params"]
+def reply(i, value):
+    print(json.dumps({"id":i, "result":value}), flush=True)
+def emit(method, **params):
+    print(json.dumps({"method": method, "params":params}), flush=True)
+read("initialize")
+reply(1, {})
+read("initialized")
+read("account/read")
+reply(2, {"account":{"type":"chatgpt"}})
+params = read("thread/start")
+assert params["sandbox"] == "read-only" and params["approvalPolicy"] == "never"
+thread = {"id":"thread-id"}
+emit("thread/started",thread=thread)
+reply(3, {"thread":thread, "model":params["model"], "modelProvider":"openai",
+          "reasoningEffort":"low", "approvalPolicy":"never", "approvalsReviewer":"user",
+          "sandbox":{"type":"readOnly", "networkAccess":False}, "cwd": os.getcwd()})
+params = read("turn/start")
+assert params["threadId"] == "thread-id" and params["effort"] == "low"
+reply(4, {"turn":{"id":"active-turn", "status":"inProgress"}})
+update = read("turn/steer")
+assert set(update) == {"threadId", "expectedTurnId", "input"}
+assert update["threadId"] == "thread-id" and update["expectedTurnId"] == "active-turn"
+body = update["input"][0]["text"]
+assert "Add a test" in body
+receipt = re.search(r"\[ACK [a-f0-9]+\]",body)[0]
+if MODE == "accepted":
+    reply(9, {"turnId":"active-turn"})
+elif MODE == "rejected":
+    print(json.dumps({"id":9, "error":{"message":"expired turn"}}),flush=True)
+for tid,phase,text in [("other-turn","final_answer","unrelated"),("active-turn","commentary","checking"),
+                       ("active-turn","final_answer","Result\n"+receipt if MODE=="accepted" else "Result")]:
+    emit("item/completed", threadId="thread-id",turnId=tid,
+         item={"type":"agentMessage","phase":phase,"text":text})
+emit("turn/completed",threadId="thread-id",turn={"id":"active-turn","status":"completed"})
+sys.stdin.read()
+"""
+
+
+@pytest.mark.parametrize("mode,state", [("accepted", "acknowledged"), ("rejected", "rejected"),
+                                         ("late", "unconfirmed")])
+def test_live_steering_scoped_once(orch, repo, monkeypatch, mode, state):
+    from backend.adapters import steering
+    from backend.collaboration import Control
+
+    fake_cli(monkeypatch, steering, STEER_SERVER.replace("MODE", repr(mode)))
+    orch.quota.get_quota.return_value = quota.parse_codex_ratelimits_response(codex_limits(), chatgpt=True)
+
+    async def go():
+        db = orch.db
+        snapshot = orch.cfg.snapshot()
+        snapshot["steering"] = True
+        snapshot["roles"]["security_review"].update(effort="low", escalate_to=[])
+        db.create_run("r", str(repo), "test", False, False, profile=snapshot)
+        await orch._prepare_workspace(db.get_run("r"))
+        orch._insert_plan_steps("r", [task(role="security_review")], False)
+        db.update_run("r", status="RUNNING")
+        orch._schedule("r")
+        running = orch._run_tasks["r"]
+        for _ in range(300):
+            step = orch.public_run("r")["steps"][0]
+            if step["steer_token"] or running.done():
+                break
+            await asyncio.sleep(.01)
+        assert step["steer_token"], (step["pause_reason"], db.get_run("r")["error"])
+        assert db.get_worker_session("r",step["id"])["external_session_id"] == "thread-id"
+        req = Control(action="steer", step_id=step["id"], role=step["role"],
+                      turn_token=step["steer_token"], message="Add a test")
+        with pytest.raises(ValueError, match="Confirm"):
+            await orch.control_step("r", req)
+        req.confirm_live = True
+        with pytest.raises(ValueError, match="ended"):
+            await orch.control_step("r", req.model_copy(update={"turn_token":"stale"}))
+        assert not db.get_step(step["id"])["mail"]
+        await orch.control_step("r", req)
+        with pytest.raises(ValueError, match="ended"):
+            await orch.control_step("r", req)
+        await asyncio.wait_for(running, 4)
+        step = orch.public_run("r")["steps"][0]
+        assert not step["steer_token"] and not orch.codex.active_turns
+        assert step["status"] == "SUCCEEDED" and step["output_text"] == "Result"
+        assert step["attempt"] == 1 and orch.quota.get_quota.await_count == 1
+        assert len(step["mail"]) == 1 and step["mail"][0]["state"] == state
+        assert step["mail"][0]["reply"] == ("Result" if mode=="accepted" else None)
+        assert "Add a test" not in json.dumps(db.list_events("r"))
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("change", [
+    {"model":"other"}, {"reasoningEffort":"high"}, {"modelProvider":"other"}, {"cwd":"/other"},
+    {"approvalPolicy":"on-request"}, {"serviceTier":"fast"}, {"approvalsReviewer":"auto_review"},
+    {"sandbox":{"type":"readOnly","networkAccess":True}},
+    {"sandbox":{"type":"workspaceWrite","networkAccess":False}},
+])
+def test_steering_refuses_changed_session_settings(change):
+    from backend.adapters.steering import _check_session
+    params = {"cwd":"/tmp/demo", "model":"gpt-6.3-astra", "reasoningEffort":"low", "modelProvider":"openai",
+              "approvalPolicy":"never", "approvalsReviewer":"user", "sandbox":{"type":"readOnly","networkAccess":False}}
+    with pytest.raises(ValueError):
+        _check_session({**params, **change}, "gpt-6.3-astra", "low", "read-only", "/tmp/demo")

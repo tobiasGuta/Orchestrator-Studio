@@ -111,8 +111,10 @@ async def run_preflight_checks(probe_quota: bool = False) -> dict[str, Any]:
             "openai": oai_q.to_dict(),
         }
 
+    report["openai"]["billing_verified"] = False
     report["ready_for_live_runs"] = bool(
-        report["git"]["ok"]
+        (not probe_quota or (oai_q.ok and not oai_q.blocked and agy_q.ok))
+        and report["git"]["ok"]
         and report["antigravity"]["ok"]
         and report["openai"]["ok"]
         and (report["zero_overage"]["ok"] or not cfg.providers.antigravity.enforce_no_overage_credits)
@@ -151,12 +153,15 @@ def _print_report(rep: dict[str, Any]) -> None:
         f"auth={oai.get('auth_detail', oai.get('detail', 'n/a'))}"
     )
 
+    print("[INFO] Codex extra billing settings are unverified. Studio checks included usage before dispatch.")
     if "quotas" in rep:
         print("\n--- Live Quota Probes ---")
         for prov, q in rep["quotas"].items():
             if not q["ok"]:
                 print(f"  {prov}: ERROR ({q.get('error')})")
                 continue
+            if q.get("blocked"):
+                print(f"  {prov}: BLOCKED ({q['blocked']})")
             for b in q["buckets"]:
                 dis = " [DISABLED]" if b["disabled"] else ""
                 print(

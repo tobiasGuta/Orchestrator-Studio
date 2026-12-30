@@ -188,6 +188,16 @@
                 placeholder="Describe what you want the agents to build or fix…"
               ></textarea>
             </div>
+            <div class="liveOptions" id="liveOptions" hidden>
+              <label>Pause at or below
+                <select id="runReserve">
+                  <option value="0">Quota exhausted</option><option value="5">5% left</option>
+                  <option value="10">10% left</option><option value="20">20% left</option><option value="30">30% left</option>
+                </select>
+              </label>
+              <label><input type="checkbox" id="steerCodex"> Enable live Codex steering</label>
+              <small>One live turn per provider across projects. Thresholds are checked before each turn and cannot cap its cost. Steering uses the experimental Codex App Server for worker tasks.</small>
+            </div>
             <div id="quotaWarning" role="status" hidden></div>
             <div class="row launch">
               <div class="tools">
@@ -661,7 +671,7 @@
         health = pf || {};
         const zo = health.zero_overage;
         $("healthPills").innerHTML =
-          `<svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#shield-check"/></svg> ${zo?.ok ? "Zero overage" : "Check overage"}`;
+          `<svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#shield-check"/></svg> ${zo?.ok ? "Google credits off" : "Check Google credits"}`;
         $("healthPills").classList.toggle("warn", !zo?.ok);
         $("healthPills").title = [...(zo?.issues || []), "Click to recheck preflight"].join("\n");
         renderProviders();
@@ -689,6 +699,12 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
             return `<section class="card providerCard ${ag ? "agy" : "codex"}">
           <div class="tools identity">${logo(p)}<div><h2>${ag ? "Antigravity" : "Codex"} <small class="version">${esc(info?.version?.match(/\d+\.\d+\.\d+/)?.[0] || "")}</small></h2>
           <small class="status ${info?.ok ? "good" : ""}" title="${esc(info?.auth_detail || info?.detail)}">${!info ? "Checking…" : info.ok ? "Connected" : !info.installed ? "Not installed" : !info.auth_ok ? "Sign-in required" : "Check version"}</small></div></div>
+          <small class="billingStatus">${ag
+            ? (health.zero_overage?.ok ? "AI credit fallback disabled" : "AI credit settings unverified")
+            : (report?.chatgpt ? "ChatGPT" : "Login type unverified") + " · " +
+              (report?.included === true ? "Included usage allowed" : report?.included === false ? "Included usage blocked" : "Eligibility unknown")
+              + " · Extra billing unverified"}</small>
+          ${report?.blocked ? '<small class="error">'+esc(report.blocked)+'</small>' : ''}
           <div class="quotaLabel">Quota remaining ${ag && pools.length > 1 ? `<select id="pool" aria-label="Antigravity quota pool">${pools.map((x) => `<option value="${esc(x)}" ${pool === x ? "selected" : ""}>${esc(x)}</option>`).join("")}</select>` : ""}</div>
           ${report && !report.ok ? `<small class="error">${esc(report.error || "Quota unavailable")}</small>` : `<div class="metrics">${(metrics.length ? metrics : [{ window_type: "5h" }, { window_type: "weekly" }]).map(bar).join("")}</div>`}
         </section>`;
@@ -1164,6 +1180,8 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
             require_approval: $("chkApproval").checked,
             simulate: $("chkSimulate").checked,
             simulate_quota_pause: $("chkSimPause").checked,
+            steering: !$("chkSimulate").checked && $("steerCodex").checked,
+            reserve_pct: $("chkSimulate").checked ? 0 : Number($("runReserve").value),
           };
           const data = await startChecked(body);
           if (!data) return;
@@ -1400,6 +1418,8 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
               repo_path: r.repo_path,
               simulate: r.simulate,
               require_approval: r.require_approval,
+              reserve_pct: r.reserve_pct || 0,
+              steering: !!r.steering,
             });
             if (!result) return;
             const { run } = result;
@@ -1653,6 +1673,7 @@ ${s.verify_output}`
                 !b.disabled &&
                 (provider === "openai" || b.pool_name.toLowerCase() === poolName.toLowerCase()),
             ) || [];
+          if (report?.blocked) warnings.add(report.blocked);
           if (!report?.ok || !relevant.length) {
             warnings.add(poolName + ": quota unavailable");
             continue;
@@ -1995,6 +2016,7 @@ ${s.verify_output}`
         if (target.id === "chkSimulate") {
           showQuotaWarning();
           $("pauseOption").hidden = !target.checked;
+          $("liveOptions").hidden = target.checked;
           if (!target.checked) $("chkSimPause").checked = false;
         }
       });

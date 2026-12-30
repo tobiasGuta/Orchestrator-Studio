@@ -23,7 +23,7 @@ Keep the listener local. Studio can list directories, read run data, launch proc
 
 ## Prepare live providers
 
-Install the unmodified local CLIs for your selected planner and workers. The repository's configured minimums are `agy` 1.5.28 and `codex` 0.177.4. Check that the server shell finds the intended installations. The two baseline profiles use both providers.
+Install the unmodified local CLIs for your selected planner and workers. The repository's configured minimums are `agy` 1.5.28 and `codex` 0.180.0. Check that the server shell finds the intended installations. The two baseline profiles use both providers.
 
 ```bash
 command -v agy

@@ -8,6 +8,10 @@ Start with the selected run's ID, status, most recent events and the affected st
 
 Studio checks available capacity before each live dispatch, including planning. It uses the lowest remaining fraction among relevant enabled windows. One empty weekly window can block a model with available five-hour capacity. Missing, invalid or unconfirmed headroom also causes a pause. A rounded percentage on the dashboard may hide a small positive fraction.
 
+Studio serializes live model turns per provider across all projects in one server process. Codex and Antigravity can run concurrently. A waiting worker gets a new quota reading once its provider is free. Operator holds and verification waits release the slot. Other processes and external clients can still use the same account. Check **Agent Office → Servers** for active and waiting tasks.
+
+The **Google credits off** badge describes the Google configuration at the last preflight check. Codex checks ChatGPT authentication and the provider's included-usage decision before dispatch and resume. Both the five-hour and weekly readings must be available. If the provider denies included usage or its status is unknown, Studio pauses even when the meters show capacity. The dashboard cannot verify whether extra Codex billing is disabled at the account level. Check your provider settings before live work. A reserve is a starting threshold and cannot cap the consumption of an individual turn.
+
 On a quota pause the engine records a Git checkpoint, a reason and an estimated `wake_at`. It holds other pending work on that provider within the run. Independent work on the other provider can finish first. The run can still show `RUNNING` while a step is paused.
 
 1. Studio refreshes both providers every 30 seconds while a dashboard is connected. Choose **Refresh quotas** for an immediate check. Inspect the pool and both reset times. If a probe failed, run `python verify_env.py --probe-quota` in the Studio environment and fix login, settings or connectivity.

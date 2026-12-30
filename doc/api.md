@@ -75,6 +75,8 @@ Paths below include `/api`. Replace `{id}` with the run ID.
 | `profile` | Saved profile ID. Omit or use null for `default_profile`. |
 | `simulate` | Defaults to false. Explicitly use true for practice. |
 | `require_approval` | Omit or use null for the policy default. Live commands can force approval. |
+| `steering` | Optional boolean, off by default. Enables in-turn messages on live Codex worker tasks. Planning and meetings remain on their existing transports. |
+| `reserve_pct` | Integer 0–90, default 0. Require remaining quota above this percentage before each live turn. A child discussion inherits at least this threshold. |
 | `simulate_quota_pause` | Defaults to false. Set true with `simulate: true` and `require_approval: false` for a pause exercise. |
 
 ## Approve a plan
@@ -108,6 +110,10 @@ A follow-up uses the source run’s repository, simulation flag and saved profil
 Discussions accept `rounds` (1 or 2, at most eight planned turns) and `reserve_pct` (integer 0–90, default 0). Replans accept `strategy` (`adapt`, `split` or `review`). See [Agent Office collaboration](collaboration.md) for quota behavior, provider references and sharing rules.
 
 Task controls require the full step ID and current role. Send `{"step_id":"r:t1","role":"research","action":"message","message":"Explain the risk"}`. Other actions are `hold`, `release`, `withdraw` with `message_id`, and `assign` with a target role in `target`. Live messages and assignments require `confirm_live: true`. Read `steps[].held`, `steps[].mail` and `receipts` from the run.
+
+For in-turn updates, wait until the running step exposes a nonempty `steer_token` in the latest run details or WebSocket state. Submit `action` = `steer` with the current `role`, full `step_id`, `message`, `confirm_live` = true and `turn_token` copied from that step's `steer_token`. The token is single-use. A stale request returns 409. A successful HTTP response means Studio submitted the update. Inspect `mail` for the outcome. Never automatically retry an unconfirmed delivery.
+
+A Codex quota report separates successful parsing (`ok`) from ChatGPT authentication (`chatgpt`), included usage authorization (`included`) and a possible dispatch block (`blocked`). Percentages may remain visible while dispatch is blocked. A task with `waiting_provider` is waiting for the provider slot before its own fresh check.
 
 A memory body looks like `{"scope":"role","role":"research","category":"lesson","text":"Check the fixture versions."}`. For `project` or `personal` scope omit the role. Categories are `preference`, `fact`, `lesson` and `decision`. Text is limited to 2000 characters.
 

@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from .codex_policy import overrides
 from .config import OrchestratorConfig, build_sanitized_env
 from .proc import drain_stderr, finish_worker, iter_ndjson_safe, spawn_cli_worker
 
@@ -36,6 +37,10 @@ class ProviderQuotaReport:
     error: str | None = None
     raw: dict[str, Any] = field(default_factory=dict)
 
+    included: bool | None = None
+    chatgpt: bool | None = None
+    blocked: str | None = None
+
     def effective_headroom_for_model(self, model_slug: str) -> tuple[float, str | None, str | None]:
         if not self.ok or not self.buckets:
             return (0.0, None, None)
@@ -60,7 +65,7 @@ class ProviderQuotaReport:
         reset_iso = binding.reset_time
         if reset_iso == EPOCH_SENTINEL:
             reset_iso = None
-        return (binding.remaining_fraction, reset_iso, binding.bucket_id)
+        return (0.0 if self.blocked else binding.remaining_fraction, reset_iso, binding.bucket_id)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -68,6 +73,9 @@ class ProviderQuotaReport:
             "ok": self.ok,
             "captured_at": self.captured_at,
             "error": self.error,
+            "blocked": self.blocked,
+            "included": self.included,
+            "chatgpt": self.chatgpt,
             "buckets": [
                 {
                     "provider": b.provider,
@@ -115,10 +123,23 @@ def parse_antigravity_usage_json(payload: dict[str, Any]) -> ProviderQuotaReport
     )
 
 
-def parse_codex_ratelimits_response(payload: dict[str, Any]) -> ProviderQuotaReport:
+def parse_codex_ratelimits_response(payload: dict[str, Any], *, chatgpt: bool | None = None) -> ProviderQuotaReport:
     now = time.time()
     result = payload.get("result", payload)
-    rl = result.get("rateLimits", {})
+    legacy = result.get("rateLimits") or {}
+    groups = result.get("rateLimitsByLimitId") or {}
+    rl = groups.get("codex") or legacy
+    allowed = result.get("ordinaryUsageAllowed")
+    blocked = None
+    if allowed is not True:
+        blocked = ("Included Codex usage is unavailable." if allowed is False
+                   else "Included Codex usage could not be verified.")
+    elif chatgpt is not True:
+        blocked = "A verified ChatGPT subscription login is required."
+    elif (groups and "codex" not in groups) or rl.get("limitId") != "codex":
+        blocked = "Codex quota group is unverified."
+    elif rl.get("spendControlReached") is True or rl.get("rateLimitReachedType"):
+        blocked = "Codex reports an active usage or spending limit."
     buckets: list[QuotaBucket] = []
 
     def _window_label(mins: int | None, fallback: str) -> str:
@@ -132,7 +153,8 @@ def parse_codex_ratelimits_response(payload: dict[str, Any]) -> ProviderQuotaRep
         entry = rl.get(key)
         if not isinstance(entry, dict):
             continue
-        used_pct = float(entry.get("usedPercent", 100.0))
+        value = entry.get("usedPercent")
+        used_pct = float(value) if type(value) in (int, float) else 100.0
         if not 0 <= used_pct <= 100:
             used_pct = 100
         remaining = max(0.0, min(1.0, (100.0 - used_pct) / 100.0))
@@ -158,8 +180,13 @@ def parse_codex_ratelimits_response(payload: dict[str, Any]) -> ProviderQuotaRep
             )
         )
 
+    if {b.window_type for b in buckets} != {"5h", "weekly"}:
+        blocked = blocked or "Codex five-hour and weekly quota windows must both be confirmed."
     return ProviderQuotaReport(
         provider="openai",
+        included=allowed if isinstance(allowed, bool) else None,
+        chatgpt=chatgpt,
+        blocked=blocked,
         ok=bool(buckets),
         error=None if buckets else "No quota buckets returned",
         captured_at=now,
@@ -228,7 +255,7 @@ async def probe_codex_quota(
 ) -> ProviderQuotaReport:
     env = build_sanitized_env()
     try:
-        proc = await spawn_cli_worker([binary, "app-server", "--listen", "stdio://"], cwd=".", env=env)
+        proc = await spawn_cli_worker([binary, "app-server", "--listen", "stdio://", *overrides()], cwd=".", env=env)
     except OSError:
         return ProviderQuotaReport(
             provider="openai",
@@ -279,6 +306,10 @@ async def probe_codex_quota(
                 raise RuntimeError(f"initialize error: {init_resp['error']}")
 
             await _send({"method": "initialized", "params": {}})
+            await _send({"id": 3, "method": "account/read", "params": {"refreshToken": False}})
+            account = (await _await_id(3)).get("result", {}).get("account") or {}
+            if account.get("type") != "chatgpt":
+                return {"error": "Sign in to Codex with ChatGPT to verify included usage."}
             await _send({"id": 2, "method": "account/rateLimits/read", "params": {}})
             return await _await_id(2)
 
@@ -290,7 +321,7 @@ async def probe_codex_quota(
                 captured_at=time.time(),
                 error=str(resp["error"]),
             )
-        return parse_codex_ratelimits_response(resp)
+        return parse_codex_ratelimits_response(resp, chatgpt=True)
     except Exception as exc:
         return ProviderQuotaReport(provider="openai", ok=False, captured_at=time.time(), error=str(exc))
     finally:

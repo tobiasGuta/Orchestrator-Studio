@@ -16,6 +16,10 @@ STRIPPED_ENV_VARS = (
     "OPENAI_API_KEY",
     "CODEX_API_KEY",
     "AGY_ADC_AUTH",
+    "OPENAI_BASE_URL",
+    "OPENAI_API_BASE",
+    "CODEX_REMOTE",
+    "CODEX_REMOTE_AUTH_TOKEN",
 )
 
 # Model -> allowed reasoning efforts per December 2026 specification
@@ -139,7 +143,7 @@ class AntigravityProviderConfig(BaseModel):
 
 class OpenAIProviderConfig(BaseModel):
     binary: str = "codex"
-    min_version: str = "0.177.4"
+    min_version: str = "0.180.0"
     transport: Literal["exec-json"] = "exec-json"
     keep_session_warm: bool = True
     quota_cache_ttl_sec: int = Field(default=60, ge=10, le=600)

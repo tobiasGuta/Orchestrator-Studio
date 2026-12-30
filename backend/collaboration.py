@@ -66,7 +66,8 @@ def save_memory(db, run, entry, key=None, revision=None):
 
 
 class Control(BaseModel, extra="forbid"):
-    action: Literal["hold", "release", "message", "withdraw", "assign"]
+    action: Literal["hold", "release", "message", "withdraw", "assign", "steer"]
+    turn_token: str = ""
     step_id: str
     role: str
     target: str = ""
@@ -84,7 +85,7 @@ def control(db, rid, req):
         if not s or s["role"] != req.role or s["task_id"] == "plan":
             raise ValueError("Assignment changed. Refresh the task.")
         sid, action = s["id"], req.action
-        if not run["simulate"] and action in ("message", "assign") and not req.confirm_live:
+        if not run["simulate"] and action in ("message", "assign", "steer") and not req.confirm_live:
             raise ValueError("Confirm the live worker and subscription use.")
         if s["status"] not in ("QUEUED", "RUNNING", "PREFLIGHT", "PAUSED_QUOTA") and not (
             s["status"] == "VERIFICATION_GATE" and s["held"]
@@ -116,13 +117,20 @@ def control(db, rid, req):
                 m["state"] in ("queued", "scheduled", "sent") for m in s["mail"]
             ):
                 raise ValueError("One pending message and three total messages per task are allowed.")
+            if action == "steer" and (
+                not run.get("steering") or run["simulate"] or s["provider"] != "openai"
+                or s["status"] != "RUNNING" or not req.turn_token
+            ):
+                raise ValueError("Live Codex steering is unavailable for this task.")
             mid = uuid.uuid4().hex
             conn.execute(
                 """INSERT INTO office_messages(id,step_id,body,state,created_at)
-                   VALUES (?,?,?,'queued',?)""", (mid, sid, req.message.strip(), utc_now_iso()),
+                   VALUES (?,?,?,?,?)""",
+                (mid, sid, req.message.strip(), "sent" if action == "steer" else "queued", utc_now_iso()),
             )
             payload["message_id"] = mid
         db.record_event(rid, "office_" + action, payload, sid)
+        return payload.get("message_id")
 
 
 def schedule_followup(db, step):

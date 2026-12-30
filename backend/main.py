@@ -203,6 +203,8 @@ class LaunchRunRequest(BaseModel):
     simulate: bool = False
     require_approval: bool | None = None
     simulate_quota_pause: bool = False
+    steering: bool = Field(default=False, strict=True)
+    reserve_pct: int = Field(default=0, ge=0, le=90, strict=True)
 
 
 class ApproveRunRequest(BaseModel):
@@ -354,6 +356,8 @@ async def create_run(req: LaunchRunRequest):
             simulate=req.simulate,
             require_approval=req.require_approval,
             simulate_quota_pause=req.simulate_quota_pause,
+            steering=req.steering,
+            reserve_pct=req.reserve_pct,
         )
     except GitFilterError as exc:
         raise HTTPException(409, str(exc)) from exc
@@ -362,7 +366,7 @@ async def create_run(req: LaunchRunRequest):
 
 @app.get("/api/runs/{run_id}")
 async def get_run(run_id: str):
-    run = db.get_run(run_id)
+    run = engine.public_run(run_id)
     if not run:
         raise HTTPException(status_code=404, detail="Run not found")
     events = db.list_events(run_id, limit=300)

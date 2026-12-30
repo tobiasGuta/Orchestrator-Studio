@@ -32,7 +32,7 @@ providers:
     quota_cache_ttl_sec: 60
   openai:
     binary: codex
-    min_version: 0.177.4
+    min_version: 0.180.0
     transport: exec-json
     keep_session_warm: true
     quota_cache_ttl_sec: 60

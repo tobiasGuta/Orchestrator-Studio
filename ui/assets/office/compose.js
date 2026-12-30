@@ -74,7 +74,19 @@ export function compose(getContext, showRun) {
     $('meetingOptions').hidden = $('meetingBudget').hidden = !asking;
     $('strategyLabel').hidden = mode!=='replan';
     $('recoveryStrategy').value = 'adapt';
-    $('meetingReserve').value = '0';
+    if (asking) {
+      const reserve = $('meetingReserve'), floor = run.reserve_pct || 0;
+      for (const option of [...reserve.options]) {
+        if (option.dataset.custom) option.remove();
+        else option.disabled = Number(option.value)<floor;
+      }
+      if (![...reserve.options].some(o=>Number(o.value)===floor)) {
+        const option = new Option(floor+'% left',String(floor));
+        option.dataset.custom='1';
+        reserve.add(option);
+      }
+      reserve.value=String(floor);
+    }
     $('meetingRounds').value = '1';
     if (asking) number();
     if (task) {
@@ -82,6 +94,11 @@ export function compose(getContext, showRun) {
       $('messageLabel').textContent = 'Question or instruction';
       $('messageHint').textContent = 'Queued work receives this with its assignment. During execution this requests another turn before verification, using the same permissions. The current turn must succeed first. Messages and replies are stored in history.';
       $('sendMessage').textContent = 'Queue message';
+      if (mode==='steer') {
+        $('messageTitle').textContent = 'Steer now · '+task.task_id+' · '+task.role;
+        $('messageHint').textContent = 'Send once to the active Codex turn with its existing permissions. If it finishes first, the update will not be queued or resent. The message and answer are saved in Handoffs.';
+        $('sendMessage').textContent = 'Steer now';
+      }
       input.value = '';
     }
     if (draft) input.value = draft;
@@ -102,7 +119,7 @@ export function compose(getContext, showRun) {
     for (const role of participants) {
       const m = origin.team.find(m=>m.role===role);
       const values = quotaFor(reports[m.provider],m.model).filter(b=>!b.disabled).map(b=>b.remaining_pct);
-      const pct = values.length && values.every(Number.isFinite) ? Math.min(...values)+'% left' : 'unknown';
+      const pct = reports[m.provider]?.blocked ? 'blocked' : values.length && values.every(Number.isFinite) ? Math.min(...values)+'% left' : 'unknown';
       const name = roleProvider(m.provider)+(origin.simulate?'':' ('+pct+')');
       counts.set(name,(counts.get(name)||0)+rounds);
     }
@@ -145,14 +162,15 @@ export function compose(getContext, showRun) {
     const meeting = action==='discuss';
     const extra = meeting ? {rounds:Number($('meetingRounds').value),reserve_pct:Number($('meetingReserve').value)}
       : {strategy:$('recoveryStrategy').value};
-    const warning = task ? 'Send to the LIVE worker? An additional turn can use quota.\n' :
+    const warning = action==='steer' ? 'Update this LIVE Codex turn now? It can consume subscription quota.\n' : task ? 'Send to the LIVE worker? An additional turn can use quota.\n' :
       'Start a separate LIVE run using subscription quota? Includes the original project goal and task summary.\n';
     if (!origin.simulate && !confirm(warning+origin.repo_path+'\n'+pins+
         (meeting?'\n'+$('meetingBudget').textContent+'\nPause at '+extra.reserve_pct+'% remaining.':''))) return;
     $('sendMessage').disabled = true;
     try {
       if (task) {
-        await control(origin,task,'message',{message,confirm_live:!origin.simulate});
+        await control(origin,task,action,{message,confirm_live:!origin.simulate,
+          turn_token: action==='steer' ? task.steer_token : undefined});
         dialog.close();
         return;
       }

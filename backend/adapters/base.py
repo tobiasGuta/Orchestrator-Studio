@@ -53,3 +53,4 @@ class WorkerOutcome:
     reset_after_seconds: int | None = None
     denied_actions: list[dict[str, Any]] = field(default_factory=list)
     exit_code: int | None = None
+    steered: tuple[str, str] | None = None

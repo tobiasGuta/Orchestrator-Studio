@@ -70,7 +70,7 @@ Both provider blocks accept `binary`, `min_version`, `transport`, `keep_session_
 | Provider | Binary | Minimum | Transport | Pinning |
 | --- | --- | --- | --- | --- |
 | `antigravity` | `agy` | 1.5.28 | `stream-json` | Choose a model and one of its catalog efforts. `default` omits the effort flag for models that expose only that option. |
-| `openai` | `codex` | 0.177.4 | `exec-json` | Only `gpt-6.3-astra` with `low`, `medium`, `high`, `xhigh` or `max`. |
+| `openai` | `codex` | 0.180.0 | `exec-json` | Only `gpt-6.3-astra` with `low`, `medium`, `high`, `xhigh` or `max`. |
 
 Antigravity requires both `enable_sandbox: true` and `enforce_no_overage_credits: true`. Warm Antigravity sessions can serve repair turns with the same settings. Codex launches a process per turn and resumes by thread ID even with the warm setting enabled.
 

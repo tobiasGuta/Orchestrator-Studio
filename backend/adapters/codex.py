@@ -4,6 +4,7 @@ import asyncio
 import json
 import pathlib
 
+from ..codex_policy import overrides
 from ..config import OrchestratorConfig, RoleConfig, build_sanitized_env
 from ..proc import (
     drain_stderr,
@@ -19,6 +20,9 @@ from .base import EventCallback, SessionCallback, TokenUsage, WorkerOutcome
 QUOTA_PATTERNS = (
     "usage_limit_reached",
     "usagelimitexceeded",
+    "ratelimitexceeded",
+    "spendlimitexceeded",
+    "sessionbudgetexceeded",
     "usage limit",
     "rate_limit_exceeded",
     "rate limit reached",
@@ -48,10 +52,39 @@ def classify_codex_error(message: str) -> str:
     return "HARD_ERROR"
 
 
+class Answer:
+    """Prefer the final phase. Older providers can omit phases entirely."""
+
+    def __init__(self):
+        self.final = []
+        self.legacy = []
+        self.phased = False
+
+    def add(self, item):
+        phase = item.get("phase")
+        text = str(item.get("text") or "").strip()
+        if phase is not None:
+            self.phased = True
+        if phase == "final_answer" and text:
+            self.final.append(text)
+        elif phase is None and text:
+            self.legacy.append(text)
+
+    def text(self, structured=False):
+        messages = self.final if self.phased else self.legacy
+        return "\n\n".join(messages[-1:] if structured else messages)
+
+
 class CodexAdapter:
     def __init__(self, cfg: OrchestratorConfig):
         self.cfg = cfg
         self._active_procs: dict[str, asyncio.subprocess.Process] = {}
+
+        self.active_turns = {}
+
+    def steer_token(self, sid):
+        active = self.active_turns.get(sid)
+        return active.token if active else None
 
     def build_command(
         self,
@@ -76,7 +109,10 @@ class CodexAdapter:
             model,
             "-c",
             f"model_reasoning_effort={json.dumps(effort)}",
+            *overrides(),
         ]
+        if not resume_thread_id:
+            cmd.extend(["--no-read-memories", "--no-subagents"])
         if output_schema_path is not None:
             cmd.extend(["--output-schema", str(output_schema_path.resolve())])
         if resume_thread_id:
@@ -119,7 +155,7 @@ class CodexAdapter:
         turn_completed = False
         turn_failed_msg: str | None = None
         last_stream_error: str | None = None
-        agent_messages: list[str] = []
+        answer = Answer()
         usage = TokenUsage()
 
         async def _consume() -> None:
@@ -138,15 +174,14 @@ class CodexAdapter:
                     item = ev.get("item") or {}
                     itype = item.get("type")
                     if etype == "item.completed" and itype == "agent_message":
-                        txt = str(item.get("text") or "")
-                        if txt:
-                            agent_messages.append(txt)
+                        answer.add(item)
                     await on_event(
                         "item_event",
                         {
                             "engine": "openai",
                             "event_type": etype,
                             "item_type": itype,
+                            "phase": item.get("phase"),
                             "status": item.get("status"),
                             "command": item.get("command"),
                             "exit_code": item.get("exit_code"),
@@ -229,8 +264,7 @@ class CodexAdapter:
             )
 
         # Codex can emit progress messages before the final structured reply.
-        messages = agent_messages[-1:] if output_schema_path is not None else agent_messages
-        final_text = "\n\n".join(messages).strip()
+        final_text = answer.text(output_schema_path is not None)
         structured = None
         if output_schema_path is not None and final_text:
             try:
@@ -249,12 +283,12 @@ class CodexAdapter:
 
         if not final_text:
             after = await worktree_fingerprint(abs_wt) if before is not None else None
-            if after is None or before == after:
+            if sandbox == "read-only" or after is None or before == after:
                 return WorkerOutcome(
                     status="HARD_ERROR",
                     external_session_id=thread_id,
                     usage=usage,
-                    error_message="Fail-closed guard: Codex exited 0 with no agent_message and no worktree edits (#56875)",
+                    error_message="Fail-closed guard: Codex exited 0 with no final agent_message or eligible worktree edits (#56875)",
                     exit_code=rc,
                 )
 

@@ -21,6 +21,7 @@ export function speech(agent, view) {
 
 export function signal(report) {
   const values = report?.ok ? (report.buckets || []).filter(b=>!b.disabled).map(b=>b.remaining_pct) : [];
+  if (report?.blocked) return 'empty';
   if (!values.length || !values.every(Number.isFinite)) return 'unknown';
   const min = Math.min(...values);
   return min === 0 ? 'empty' : min<15 ? 'low' : 'ok';
@@ -51,13 +52,16 @@ function opinion(run,t,stale) {
 
 function taskControls(run,t,stale) {
   if (stale || !manageable(run,t)) return '';
-  const mail = run.steps.find(s=>s.id===t.id).mail || [];
+  const step = run.steps.find(s=>s.id===t.id);
+  const mail = step.mail || [];
   const pending = mail.find(m=>['sent','queued','scheduled'].includes(m.state));
   const button = (action,label)=>'<button data-control="'+action+'" data-step="'+esc(t.id)+'">'+label+'</button>';
   return '<div class="taskControls">'+
     (t.held ? button('release',t.status==='RUNNING'?'Cancel hold':'Release') :
       button('hold',t.status==='RUNNING'?'Hold after turn':'Hold'))+
+    (step.waiting_provider ? '<small>Waiting for '+roleProvider(t.provider)+' across projects</small>' : '')+
     (!run.discussion && !pending && mail.length<3 ? button('message','Message') : '')+
+    (step.steer_token && !pending && mail.length<3 ? button('steer','Steer now') : '')+
     (pending ? '<small>Message '+text(pending.state)+'</small>' : '')+
     (pending?.state==='queued'?button('withdraw','Withdraw'):'')+'</div>';
 }
@@ -83,7 +87,13 @@ function capacity(reports) {
         (valid ? '<meter max="100" value="'+b.remaining_pct+'"></meter>' : '')+
         (b.reset_time && valid ? '<small data-until="'+Date.parse(b.reset_time)+'"></small>' : '')+'</div>';
     }).join('') : '<small>Quota unavailable</small>';
-    return '<div class="providerStats"><b>'+roleProvider(key)+'</b>'+lines+'</div>';
+    const live = state.runs.filter(r=>!r.simulate && !['SUCCEEDED','FAILED'].includes(r.status));
+    const tasks = live.flatMap(r=>r.steps || r.floor || []).filter(t=>t.provider===key);
+    const busy = tasks.filter(t=>t.status==='RUNNING').length;
+    const waiting = tasks.filter(t=>t.status==='PREFLIGHT' && !t.held).length;
+    const status = '<small>'+busy+' / 1 active · '+waiting+' checking or waiting</small>';
+    return '<div class="providerStats"><b>'+roleProvider(key)+'</b>'+status+
+      (report?.blocked?'<small>'+text(report.blocked)+'</small>':'')+lines+'</div>';
   }).join('');
 }
 
@@ -172,7 +182,7 @@ export function rooms({run, view, looks, reports, select, switchRun, openCompose
       const total = items.reduce((n,s)=>n+(s.tokens||s.token_usage?.total_tokens||0),0);
       const done = items.filter(s=>s.status==='SUCCEEDED').length;
       const team = items.map(s=>'<span class="floorRole" data-status="'+esc(s.status)+'">'+text(s.role)+' · '+
-        text(s.held?'hold':human(s.status))+'</span>').join('');
+        text(s.held?'hold':s.waiting_provider?'waiting for provider':human(s.status))+'</span>').join('');
       return '<button class="projectFloor" data-floor-run="'+esc(r.id)+'" aria-pressed="'+(run?.id===r.id)+'">'+
         '<span><b>'+text(r.display_name || r.profile_name || r.id)+'</b> · '+text(r.id)+'<br>'+text(r.repo_path)+
         '</span><small>'+(r.simulate?'Dry run':'Live')+' · '+text(human(r.status))+'<br>'+done+' / '+items.length+
@@ -196,7 +206,7 @@ export function rooms({run, view, looks, reports, select, switchRun, openCompose
     if (target?.dataset.control && !stale) {
       const t = run.steps.find(s=>s.id===target.dataset.step);
       const action = target.dataset.control;
-      if (action==='message') return openComposer('message',t);
+      if (action==='message' || action==='steer') return openComposer(action,t);
       try {
         const message_id = t.mail?.find(m=>m.state==='queued')?.id;
         await control(run,t,action,{message_id});
