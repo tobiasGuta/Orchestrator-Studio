@@ -38,7 +38,7 @@ export function compose(getContext, showRun) {
     $('messageLabel').textContent = editing ? 'Notes for this role across projects' : asking ? 'Question' : 'What should change?';
     input.required = !editing;
     input.value = editing ? notes() : asking ? '' :
-      'Revisit the original goal. '+run.steps.filter(s=>s.status==='FAILED').map(s=>'Investigate '+s.task_id+' before retrying.').join(' ');
+      'Revisit the original goal. '+run.steps.filter(s=>['FAILED','BLOCKED'].includes(s.status)).map(s=>'Investigate '+s.task_id+' before retrying.').join(' ');
     $('includeNotes').hidden = editing || !notes();
     $('includeReplies').hidden = !asking || !run.discussion || !run.steps.some(s=>s.status==='SUCCEEDED');
     $('officeParticipants').hidden = !asking;

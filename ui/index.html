@@ -1125,7 +1125,7 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
       function statusPillClass(st) {
         if (st === "SUCCEEDED") return "ok";
         if (st === "PAUSED_QUOTA" || st === "AWAITING_APPROVAL" || st === "AWAITING_VERIFICATION" || st === "OVERLOAD_BACKOFF") return "warn";
-        if (st === "FAILED") return "err";
+        if (st === "FAILED" || st === "BLOCKED") return "err";
         return "";
       }
 
@@ -1145,7 +1145,7 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
         <div class="historyActions" data-id="${esc(r.id)}">
           <small>${r.simulate ? "Dry run" : "Live"} · ${esc(r.profile_name || "Legacy")}</small>
           <button data-op="rename">${icon("pencil")}Rename</button>
-          ${["FAILED", "SUCCEEDED"].includes(r.status) ? `${r.discussion ? "" : `<button data-op="retry">${icon("rotate-cw")}Retry</button>`}<button data-op="delete">${icon("trash-2")}Delete</button>` : ""}
+          ${["FAILED", "SUCCEEDED", "BLOCKED"].includes(r.status) ? `${r.discussion ? "" : `<button data-op="retry">${icon("rotate-cw")}Retry</button>`}<button data-op="delete">${icon("trash-2")}Delete</button>` : ""}
         </div></div>
       `,
             )
@@ -1267,12 +1267,12 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
           actions.push(`<button class="sm warn" data-tab="diff">Review diff to verify</button>`);
         }
         if (["PAUSED_QUOTA", "RECOVERED"].includes(r.status)) {
-          actions.push(`<button class="sm warn" data-action="resumeRun">Verify Quota &amp; Resume</button>`);
+          actions.push(`<button class="sm warn" data-action="resumeRun">${r.steps?.some(s => s.pending_verification_sha) ? "Resume verification" : "Verify Quota &amp; Resume"}</button>`);
         }
         if (r.status === "SUCCEEDED" && !r.discussion) {
           actions.push(`<button class="sm ok" data-action="mergeRun">Merge Branch</button><button class="sm" data-action="squashRun">Squash Merge</button>`);
         }
-        if (!["SUCCEEDED", "FAILED"].includes(r.status)) {
+        if (!["SUCCEEDED", "FAILED", "BLOCKED"].includes(r.status)) {
           actions.push(`<button class="sm err" data-action="cancelRun">Cancel</button>`);
         }
         $("activeRunActions").innerHTML = actions.join("");
@@ -1588,6 +1588,8 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
             );
           case "paused_quota":
             return (p.reason || "Quota unavailable") + " · next check " + p.wake_at;
+          case "step_retry":
+            return "Retrying at the same effort (" + p.to_effort + ")";
           case "effort_escalated":
             return "Retrying at " + p.to_effort + " effort";
           case "turn_completed":
@@ -1762,6 +1764,7 @@ ${s.verify_output}`
           AWAITING_APPROVAL: "Approval required",
           AWAITING_VERIFICATION: "Review changes before verification",
           SUCCEEDED: "Run completed",
+          BLOCKED: "Review blocked",
           FAILED: r.error === "Cancelled by operator" ? "Run cancelled" : "Run failed",
         }[r.status];
         if (!alertsOn || !label || before === r.status) return;

@@ -1,6 +1,6 @@
 // A projection of Studio's selected snapshot. No clock, transport or command interface.
 const priority = ['RUNNING','VERIFICATION_GATE','PAUSED_QUOTA','OVERLOAD_BACKOFF','CRASH_RECOVERY',
-  'PREFLIGHT','AWAITING_APPROVAL','QUEUED','FAILED','SUCCEEDED'];
+  'BLOCKED','PREFLIGHT','AWAITING_APPROVAL','QUEUED','FAILED','SUCCEEDED'];
 
 export const labels = {
   ON_HOLD:'On hold', IDLE: 'Idle', PLANNING: 'Planning', APPROVAL: 'Approval needed',
@@ -9,7 +9,7 @@ export const labels = {
   CODING: 'Editing', REVIEWING: 'Reviewing', RUNNING_TOOL: 'Using a tool', RUNNING: 'Running',
   VERIFYING: 'Verifying', GATE: 'Verification gate', VERIFY_APPROVAL: 'Review diff', PAUSED_QUOTA: 'Quota pause',
   FROZEN: 'Provider paused', OVERLOAD_BACKOFF: 'Provider delay', CRASH_RECOVERY: 'Recovery',
-  FAILED: 'Failed', CANCELLED: 'Cancelled', SUCCEEDED: 'Succeeded', UNKNOWN: 'Unknown',
+  BLOCKED: 'Review blocked', FAILED: 'Failed', CANCELLED: 'Cancelled', SUCCEEDED: 'Succeeded', UNKNOWN: 'Unknown',
 };
 
 export const human = value => String(value || '').toLowerCase().replaceAll('_',' ');
@@ -62,7 +62,8 @@ function activity(step, member, run, events, cancelled) {
     if (failure?.error?.startsWith('Verification environment/setup error')) return 'SETUP_ERROR';
     return 'FAILED';
   }
-  if (run.status === 'FAILED') return 'HELD';
+  if (step.status === 'BLOCKED') return 'BLOCKED';
+  if (['FAILED','BLOCKED'].includes(run.status)) return 'HELD';
   if (step.held && step.status!=='RUNNING' && step.status!=='PAUSED_QUOTA') return 'ON_HOLD';
   if (step.status === 'AWAITING_APPROVAL') return 'APPROVAL';
   if (['QUEUED','PREFLIGHT'].includes(step.status) && !member.planner) {
@@ -86,7 +87,7 @@ function activity(step, member, run, events, cancelled) {
 
 const activityKinds = new Set(['worker_init','step_dispatched','verification_requested','verification_result',
   'verification_approved','paused_quota','overload_backoff',
-  'attempt_interrupted','step_failed','effort_escalated','turn_completed','plan_generated']);
+  'attempt_interrupted','step_failed','step_blocked','step_retry','effort_escalated','turn_completed','plan_generated']);
 
 function recent(events, tasks) {
   const ids = new Set(tasks.map(t => t.id).filter(Boolean));

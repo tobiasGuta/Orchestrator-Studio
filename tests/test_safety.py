@@ -1199,7 +1199,7 @@ def test_truncated_diff_lists_every_path_and_warns_at_approval(orch, repo):
             "review", worktree_path=str(wt), base_sha=peer.base_sha, status="AWAITING_APPROVAL"
         )
         orch._insert_plan_steps("review", [task(verify_cmd="pytest")], True)
-        orch.agy.execute_step = AsyncMock(return_value=WorkerOutcome("SUCCESS", response_text="checked"))
+        orch.agy.execute_step = AsyncMock(return_value=WorkerOutcome("SUCCESS", response_text='{"review":"complete"}\nchecked'))
         await orch.approve_run("review", approved_commands=["pytest"])
         await wait_for_verification(orch, "review")
         prompt = orch.agy.execute_step.await_args.kwargs["prompt"]
@@ -1798,7 +1798,7 @@ def test_shared_provider_slot_and_fresh_eligibility(orch, repo):
             calls.append(run["id"])
             entered.set()
             await release.wait()
-            return WorkerOutcome("SUCCESS", response_text="OK")
+            return WorkerOutcome("SUCCESS", response_text='{"review":"complete"}\nOK')
 
         orch._run_live_worker = worker
         orch._schedule("one")
@@ -1863,7 +1863,7 @@ if MODE == "accepted":
 elif MODE == "rejected":
     print(json.dumps({"id":9, "error":{"message":"expired turn"}}),flush=True)
 for tid,phase,text in [("other-turn","final_answer","unrelated"),("active-turn","commentary","checking"),
-                       ("active-turn","final_answer","Result\n"+receipt if MODE=="accepted" else "Result")]:
+                       ("active-turn","final_answer",'{"review":"complete"}\nResult'+("\n"+receipt if MODE=="accepted" else ""))]:
     emit("item/completed", threadId="thread-id",turnId=tid,
          item={"type":"agentMessage","phase":phase,"text":text})
 emit("turn/completed",threadId="thread-id",turn={"id":"active-turn","status":"completed"})
@@ -1933,3 +1933,143 @@ def test_steering_refuses_changed_session_settings(change):
               "approvalPolicy":"never", "approvalsReviewer":"user", "sandbox":{"type":"readOnly","networkAccess":False}}
     with pytest.raises(ValueError):
         _check_session({**params, **change}, "gpt-6.3-astra", "low", "read-only", "/tmp/demo")
+
+
+@pytest.mark.parametrize("role", ["boilerplate", "security_review"])
+@pytest.mark.parametrize("reply", [
+    "Accuracy review blocked. The six target files are unavailable.\n\n[HELP] Can you provide them?",
+    '{"review":"blocked"}\nUnable to inspect the target files.',
+    '{"review":"complete"}',
+    '{"review":"unknown"}\nMissing evidence.',
+    '{"review":"complete"}\n{"review":"blocked"}\nConflicting status.',
+    '{"review":"blocked","review":"complete"}\nMissing evidence.',
+])
+def test_incomplete_review_blocks_dependents(orch, repo, role, reply):
+    async def run():
+        orch.cfg.roles[role].sandbox = "read-only"
+        orch.cfg.roles[role].effort = "low"
+        orch.cfg.roles[role].escalate_to = []
+        if role == "security_review":
+            orch.quota.get_quota.return_value = quota.parse_codex_ratelimits_response(codex_limits(), chatgpt=True)
+        db = orch.db
+        db.create_run("r", str(repo), "goal", False, False, profile=orch.cfg.snapshot())
+        await orch._prepare_workspace(db.get_run("r"))
+        orch._insert_plan_steps("r", [
+            task(role=role), task(id="t2", role="core_logic", depends_on=["t1"]),
+        ], False)
+        db.update_run("r", status="RUNNING")
+        worker = AsyncMock(return_value=WorkerOutcome("SUCCESS", response_text=reply))
+        orch.codex.execute_step = orch.agy.execute_step = worker
+        await orch._execute_dag("r")
+        worker.assert_awaited_once()
+        assert '{"review":"blocked"}' in worker.await_args.kwargs["prompt"]
+        result = db.get_run("r")
+        assert result["status"] == "BLOCKED" and "t1" in result["error"]
+        assert [s["status"] for s in result["steps"]] == ["BLOCKED", "QUEUED"]
+        assert result["steps"][0]["output_text"]
+        assert [e["kind"] for e in db.office_history("r")] == ["step_dispatched", "step_blocked"]
+        assert (await orch.resume_run("r"))["status"] == "BLOCKED"
+        assert db.delete_history("r")
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("role", ["boilerplate", "core_logic"])
+@pytest.mark.parametrize("edit", ["none", "before_boot", "before_resume"])
+def test_pending_verification_recovers_without_another_turn(orch, repo, monkeypatch, role, edit):
+    from pathlib import Path
+
+    async def run():
+        if role == "core_logic":
+            orch.quota.get_quota.return_value = quota.parse_codex_ratelimits_response(codex_limits(), chatgpt=True)
+        db = orch.db
+        db.create_run("r", str(repo), "goal", False, True, profile=orch.cfg.snapshot())
+        await orch._prepare_workspace(db.get_run("r"))
+        orch._insert_plan_steps("r", [task(role=role, verify_cmd="pytest -q")], True)
+        db.update_run("r", status="AWAITING_APPROVAL")
+        worker = AsyncMock(return_value=WorkerOutcome("SUCCESS", response_text="Ready for verification"))
+        orch._run_live_worker = worker
+        capture = AsyncMock(return_value=(0, b"ok", b""))
+        monkeypatch.setattr(engine, "capture", capture)
+        await orch.approve_run("r", approved_commands=["pytest -q"])
+        old = await wait_for_verification(orch, "r")
+        wt = Path(db.get_run("r")["worktree_path"])
+        await orch.shutdown()
+        db.close()
+        reopened = StateDB(db.db_path)
+        fresh = engine.OrchestratorEngine(orch.cfg, reopened, orch.quota, AsyncMock())
+        fresh._run_live_worker = worker
+        try:
+            if edit == "before_boot":
+                (wt / "changed").touch()
+            await fresh.recover_on_boot()
+            if edit != "before_boot":
+                assert reopened.get_run("r")["status"] == "RECOVERED"
+                if edit == "before_resume":
+                    (wt / "changed").touch()
+                await fresh.resume_run("r")
+                if edit == "none":
+                    new = await wait_for_verification(fresh, "r")
+                    assert new["sha"] == old["sha"] and new["request_id"] != old["request_id"]
+                    with pytest.raises(ValueError, match="expired"):
+                        await fresh.approve_verification("r", old)
+                    capture.assert_not_awaited()
+                    await fresh.approve_verification("r", new)
+                await fresh._run_tasks["r"]
+            result = reopened.get_run("r")
+            if edit == "none":
+                assert result["status"] == "SUCCEEDED"
+                assert result["steps"][0]["attempt"] == 1
+                assert result["steps"][0]["output_text"] == "Ready for verification"
+                assert result["steps"][0]["pending_verification_sha"] is None
+                capture.assert_awaited_once()
+            else:
+                assert result["status"] == "FAILED" and "worktree changed" in result["error"]
+                capture.assert_not_awaited()
+            worker.assert_awaited_once()
+            orch.quota.get_quota.assert_awaited_once()
+        finally:
+            await fresh.shutdown()
+            reopened.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("ladder,kind,effort", [
+    ([], "step_retry", "low"),
+    (["medium"], "effort_escalated", "medium"),
+])
+def test_retry_event_distinguishes_escalation(orch, ladder, kind, effort):
+    async def run():
+        orch.cfg.roles["boilerplate"].escalate_to = ladder
+        orch.db.create_run("r", ".", "goal", True, False)
+        orch._insert_plan_steps("r", [task(verify_cmd="pytest")], False)
+        orch._run_simulated_worker = AsyncMock(return_value=WorkerOutcome("SUCCESS"))
+        orch._run_verification_gate = AsyncMock(side_effect=[(False, "wrong sign"), (True, "passed")])
+        await orch._execute_dag("r")
+        assert orch.db.get_run("r")["status"] == "SUCCEEDED"
+        retries = [e for e in orch.db.list_events("r") if e["kind"] in ("step_retry", "effort_escalated")]
+        assert [e["kind"] for e in retries] == [kind]
+        payload = retries[0]["payload"]
+        assert (payload["from_effort"], payload["to_effort"], payload["next_attempt"]) == ("low", effort, 2)
+        assert orch._run_simulated_worker.await_args.args[1]["effort"] == effort
+
+    asyncio.run(run())
+
+
+def test_resident_exit_failure_cannot_create_pending_approval(orch, repo):
+    async def run():
+        db = orch.db
+        db.create_run("r", str(repo), "goal", False, True)
+        await orch._prepare_workspace(db.get_run("r"))
+        orch._insert_plan_steps("r", [task(verify_cmd="pytest")], True)
+        db.update_run("r", status="AWAITING_APPROVAL")
+        orch._run_live_worker = AsyncMock(return_value=WorkerOutcome("SUCCESS", response_text="ready"))
+        orch.agy.finish_step = AsyncMock(return_value=WorkerOutcome("HARD_ERROR", exit_code=2))
+        await orch.approve_run("r", approved_commands=["pytest"])
+        await asyncio.wait_for(orch._run_tasks["r"], 5)
+        assert db.get_run("r")["status"] == "FAILED"
+        assert db.get_step("r:t1")["pending_verification_sha"] is None
+        assert "verification_requested" not in {event["kind"] for event in db.list_events("r")}
+
+    asyncio.run(run())

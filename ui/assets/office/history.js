@@ -54,6 +54,7 @@ export function atMilestone(run, history, index) {
         if (step) step.status = 'VERIFICATION_GATE';
         break;
       case 'step_succeeded': if (step) step.status = 'SUCCEEDED'; break;
+      case 'step_blocked': if (step) step.status = 'BLOCKED'; break;
       case 'step_failed':
         if (step) step.status = 'FAILED';
         if (e.failure === 'denied') payload.denied_actions = [{}];
@@ -96,7 +97,7 @@ export function taskStats(tasks, timeline, simulated, now) {
       checks++;
       if (e.passed === 0 || e.passed === false) failed++;
     }
-    if (['verification_result','step_failed','paused_quota','overload_backoff','attempt_interrupted',
+    if (['verification_result','step_blocked','step_failed','paused_quota','overload_backoff','attempt_interrupted',
          'step_succeeded','plan_generated'].includes(e.kind) && open.has(e.step_id)) {
       if (Number.isFinite(time)) elapsed += Math.max(0,time-open.get(e.step_id));
       open.delete(e.step_id);

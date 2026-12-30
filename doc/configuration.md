@@ -72,7 +72,7 @@ Both provider blocks accept `binary`, `min_version`, `transport`, `keep_session_
 | `antigravity` | `agy` | 1.5.28 | `stream-json` | Choose a model and one of its catalog efforts. `default` omits the effort flag for models that expose only that option. |
 | `openai` | `codex` | 0.180.0 | `exec-json` | Only `gpt-6.3-astra` with `low`, `medium`, `high`, `xhigh` or `max`. |
 
-Antigravity requires both `enable_sandbox: true` and `enforce_no_overage_credits: true`. Warm Antigravity sessions can serve repair turns with the same settings. Codex launches a process per turn and resumes by thread ID even with the warm setting enabled.
+Antigravity requires both `enable_sandbox: true` and `enforce_no_overage_credits: true`. Warm Antigravity sessions can serve follow-up messages before verification. Studio checks the worker exit before requesting verification. Repairs resume by conversation ID. Codex launches a process per turn and resumes by thread ID even with the warm setting enabled.
 
 On startup and health recheck, Studio runs `agy models`, separates model names from effort suffixes and caches discovered combinations in `data/agy-models.json`. The health response lists `provider_models` and `model_catalog`. Cached and built-in entries help restore pins offline. Confirm current availability with the provider before live use.
 

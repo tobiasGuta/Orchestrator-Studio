@@ -40,8 +40,8 @@ Run status summarizes the graph. The database validates transitions for each liv
 
 | Level | Normal progression | Exceptions |
 | --- | --- | --- |
-| Run | `QUEUED → PLANNING → AWAITING_APPROVAL → RUNNING → SUCCEEDED` | Approval can be skipped. Runs can pause in `AWAITING_VERIFICATION` for one-time command approval or in `PAUSED_QUOTA`, return as `RECOVERED` after restart or end in `FAILED`. |
-| Worker step | `AWAITING_APPROVAL → QUEUED → PREFLIGHT → RUNNING → VERIFICATION_GATE → SUCCEEDED` | Steps can start queued. `OVERLOAD_BACKOFF`, `PAUSED_QUOTA` and `CRASH_RECOVERY` can return to preflight. Repairs re-enter preflight. `FAILED` is terminal. |
+| Run | `QUEUED → PLANNING → AWAITING_APPROVAL → RUNNING → SUCCEEDED` | Approval can be skipped. Runs can pause in `AWAITING_VERIFICATION` for one-time command approval or in `PAUSED_QUOTA`, return as `RECOVERED` after restart or end in `FAILED` or `BLOCKED`. |
+| Worker step | `AWAITING_APPROVAL → QUEUED → PREFLIGHT → RUNNING → VERIFICATION_GATE → SUCCEEDED` | Steps can start queued. `OVERLOAD_BACKOFF`, `PAUSED_QUOTA` and `CRASH_RECOVERY` can return to preflight. Repairs re-enter preflight. `FAILED` and `BLOCKED` are terminal. |
 
 Planning can pause before any worker tasks exist. The scheduler holds pending work on a paused provider in that run. Once nothing else is ready, a remaining pause takes precedence over a failure in the aggregate status. A failed dependency does not authorize downstream tasks.
 
@@ -53,7 +53,7 @@ The [common adapter types](../backend/adapters/base.py) describe worker outcomes
 
 [antigravity.py](../backend/adapters/antigravity.py) uses resident `--input-format stream-json --output-format stream-json` workers. The command includes `--model`, the applicable `--effort`, `--add-dir` for the worktree, `--disable-slash-commands`, scoped `--settings` and a log file. Structured planning adds `--json-schema`. Every role passes `--sandbox`. Studio supplies no command allowlist. Read-only roles deny command, file write and MCP actions, and reviewers receive a bounded diff excerpt. Headless planning avoids `--mode plan`.
 
-A worker can stay resident for another turn at the same run, step, model, effort and sandbox. A replacement resumes via `--conversation <uuid>`. Never use implicit continuation. A successful step requires a successful result, nonempty response or structured output, no timeout or denied actions and a confirmed zero exit. Exit 3 with `AGY_ERROR:` containing `RESOURCE_EXHAUSTED` takes the quota path even if marked retryable.
+Before saving a verification request, Studio closes the resident worker and checks its exit code. A repair can resume the explicit conversation. A worker can stay resident for another turn at the same run, step, model, effort and sandbox. A replacement resumes via `--conversation <uuid>`. Never use implicit continuation. A successful step requires a successful result, nonempty response or structured output, no timeout or denied actions and a confirmed zero exit. Exit 3 with `AGY_ERROR:` containing `RESOURCE_EXHAUSTED` takes the quota path even if marked retryable.
 
 ### Codex
 

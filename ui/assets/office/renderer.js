@@ -860,7 +860,7 @@ function drawBoard(ctx) {
   }
   for (const task of whiteboard) {
     const {x,y} = points.get(task.task_id);
-    const color = ({SUCCEEDED:PAL.greenMid, FAILED:PAL.terra, RUNNING:PAL.blue,
+    const color = ({SUCCEEDED:PAL.greenMid, BLOCKED:PAL.terra, FAILED:PAL.terra, RUNNING:PAL.blue,
       PAUSED_QUOTA:PAL.orange, VERIFICATION_GATE:PAL.purpMid})[task.status] || PAL.slate;
     px(ctx,x-2,y-1,4,whiteboard.length>5?2:3,color);
   }
@@ -1019,7 +1019,7 @@ function renderOffice() {
 const emotes = {
   APPROVAL:'approval', VERIFY_APPROVAL:'approval', PAUSED_QUOTA:'quota', FROZEN:'quota',
   PLANNING:'idea',
-  CODING:'code', RUNNING_TOOL:'code', REVIEWING:'code', FAILED:'approval', DENIED:'approval', SETUP_ERROR:'approval',
+  CODING:'code', RUNNING_TOOL:'code', REVIEWING:'code', BLOCKED:'approval', FAILED:'approval', DENIED:'approval', SETUP_ERROR:'approval',
   WAITING:'sweat', HELD:'sweat', OVERLOAD_BACKOFF:'sweat', CRASH_RECOVERY:'sweat',
   VERIFYING:'code', GATE:'code', READING:'idea',
 };

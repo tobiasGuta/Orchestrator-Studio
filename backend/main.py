@@ -404,7 +404,7 @@ async def office_history(run_id: str):
     run = db.get_run(run_id)
     if not run:
         raise HTTPException(404, "Run not found")
-    if run["status"] not in {"SUCCEEDED", "FAILED"}:
+    if run["status"] not in {"SUCCEEDED", "FAILED", "BLOCKED"}:
         raise HTTPException(409, "Replay is available when the run has finished.")
     return {"history": db.office_history(run_id)}
 

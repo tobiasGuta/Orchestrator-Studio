@@ -1164,6 +1164,7 @@ header:has(+ :popover-open) #appearanceButton {
 .node.SUCCEEDED small {
   color: var(--ok);
 }
+.node.BLOCKED small,
 .node.FAILED small {
   color: var(--err);
 }

@@ -600,3 +600,16 @@ def test_office_memory_scopes_and_versions(isolated_client, tmp_path):
     assert len(client.get(b, headers=headers).json()["entries"]) == 1
     assert client.delete(f"{a}/{key}?revision=2", headers=headers).status_code == 200
     assert "small fixtures" not in str(module.db.get_run("a"))
+
+
+def test_blocked_run_is_terminal_and_cannot_merge(isolated_client):
+    client = isolated_client
+    client.headers["host"] = "localhost:8765"
+    db = client.app.state.test_db
+    db.create_run("blocked", ".", "review", False, True)
+    db.update_run("blocked", status="BLOCKED")
+    url = "/api/runs/blocked"
+    assert client.post(url + "/merge").status_code == 400
+    assert client.post(url + "/merge?squash=true").status_code == 400
+    assert client.get(url + "/office").status_code == 200
+    assert client.delete(url).status_code == 200

@@ -13,7 +13,7 @@ const fields = rows => '<dl>' + rows.filter(([,v]) => v != null && v !== '').map
   '<dt>'+k+'</dt><dd>'+text(v)+'</dd>').join('')+'</dl>';
 
 export function tone(state) {
-  if (['CANCELLED','FAILED','DENIED','SETUP_ERROR'].includes(state)) return 'err';
+  if (['CANCELLED','FAILED','BLOCKED','DENIED','SETUP_ERROR'].includes(state)) return 'err';
   if (['SUCCEEDED','RUNNING','CODING','READING','RUNNING_TOOL','VERIFYING','REVIEWING'].includes(state)) return 'ok';
   if (['IDLE','QUEUED','WAITING','UNKNOWN'].includes(state)) return 'quiet';
   if (state === 'PLANNING') return 'planning';
@@ -25,6 +25,7 @@ const decision = {
   AWAITING_VERIFICATION:'Review the checkpoint in the Diff tab before approving verification.',
   PAUSED_QUOTA:'Quota pause. Studio must confirm capacity before resuming.',
   RECOVERED:'Recovered after interruption. Inspect work before resuming in the run monitor.',
+  BLOCKED:'Review blocked. Check the agent output before retrying.',
   FAILED:'Run failed. Inspect the timeline in the run monitor.',
   CANCELLED:'Run cancelled.',
 };

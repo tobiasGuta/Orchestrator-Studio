@@ -23,13 +23,14 @@ An overload is handled separately. `OVERLOAD_BACKOFF` retries after 5, 10 and 20
 
 ## Restart and recovery
 
-Stop when idle if possible. After an unexpected exit, restart **one** server from the same Studio directory and account. Check `boot_recovery` with the [authenticated health request](api.md#exercise-the-api). Startup inspects interrupted queued, planning and running work, including runs waiting for verification. A restart invalidates any pending verification request. Resume the recovered task and review its next checkpoint. It attempts to stop identifiable orphan workers, reconcile Git state and checkpoint pending edits. An interrupted attempt can appear as `attempt_interrupted`.
+Stop when idle if possible. After an unexpected exit, restart **one** server from the same Studio directory and account. Check `boot_recovery` with the [authenticated health request](api.md#exercise-the-api). Startup inspects interrupted queued, planning and running work, including runs waiting for verification. A restart invalidates any pending verification request. For a saved verification checkpoint, **Resume verification** requests fresh approval for the same commit without another model turn. Studio stops if the worktree changed. This applies to new checkpoints still awaiting approval, not checks already authorized or in flight. For other interrupted work, Studio attempts to stop identifiable orphan workers, reconcile Git state and checkpoint pending edits. An interrupted attempt can appear as `attempt_interrupted`.
 
 | Status | Operator action |
 | --- | --- |
 | `AWAITING_APPROVAL` | Review the plan and commands. Approve or cancel. |
 | `PAUSED_QUOTA` | Follow the quota procedure above. |
-| `RECOVERED` | Check the worktree, previous events and any interrupted host test. Use **Verify Quota & Resume**. |
+| `RECOVERED` | Check the worktree, previous events and any interrupted host test. Use **Resume verification** for a pending check or **Verify Quota & Resume** for interrupted work. |
+| `BLOCKED` | Read the reviewer’s output, resolve missing access or unclear instructions, and retry with a new plan. Blocked runs cannot merge. |
 | `FAILED` | Inspect the error and preserve useful changes. Retry creates a separate run. |
 | `SUCCEEDED` | Review the results and diff before any [merge](runs.md#decide-whether-to-merge). |
 

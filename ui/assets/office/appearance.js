@@ -58,7 +58,7 @@ export function dress({id, member, state}, index, counts, draft) {
   const extraNames = ['Mira','Kai','Piper','Remy','Lee','Jo','Nico','Bea','Max','Cleo'];
   const name = prefs.name || (count === 1 ? presets[base].name : extraNames[index] || 'Agent '+(index+1));
   const art = {...preset, index, count, preset:preset.id, id, name, home, station:prefs.station, state, prefs,
-    resting:['IDLE','SUCCEEDED','FAILED','CANCELLED','DENIED','SETUP_ERROR'].includes(state)};
+    resting:['IDLE','SUCCEEDED','FAILED','BLOCKED','CANCELLED','DENIED','SETUP_ERROR'].includes(state)};
   if (prefs.accessory) {
     art.hasGlasses = ['both','glasses'].includes(prefs.accessory);
     art.hasHeadphones = ['both','headphones'].includes(prefs.accessory);

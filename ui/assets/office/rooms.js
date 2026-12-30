@@ -9,7 +9,7 @@ const phrases = {
   CODING:'EDITING FILES', REVIEWING:'REVIEWING', RUNNING_TOOL:'USING A TOOL', RUNNING:'WORKING',
   VERIFYING:'CHECKING', GATE:'CHECKPOINT', VERIFY_APPROVAL:'REVIEW THE DIFF', PAUSED_QUOTA:'QUOTA PAUSE',
   FROZEN:'WAITING ON QUOTA', OVERLOAD_BACKOFF:'RETRYING SOON', CRASH_RECOVERY:'RECOVERING',
-  FAILED:'TASK FAILED', DENIED:'TOOL BLOCKED', SETUP_ERROR:'CHECK SETUP', SUCCEEDED:'TASK DONE',
+  BLOCKED:'REVIEW BLOCKED', FAILED:'TASK FAILED', DENIED:'TOOL BLOCKED', SETUP_ERROR:'CHECK SETUP', SUCCEEDED:'TASK DONE',
   ON_HOLD:'ON HOLD', IDLE:'ON BREAK', CANCELLED:'CANCELLED', PREFLIGHT:'CHECKING QUOTA', QUEUED:'IN QUEUE', HELD:'STOPPED'
 };
 
@@ -35,7 +35,7 @@ function manageable(run,t) {
 
 // Suggestions can only open an editable draft. No agent text can start a meeting.
 function helpQuestion(step) {
-  if (!['SUCCEEDED','VERIFICATION_GATE'].includes(step.status)) return '';
+  if (!['SUCCEEDED','VERIFICATION_GATE','BLOCKED'].includes(step.status)) return '';
   const reply = safe(step.output_text);
   const question = reply.match(/^\[HELP\][ \t]+([^\r\n]{1,400})\r?$/m)?.[1];
   return question ? visibleDiffText(question.trim()) : '';
@@ -87,7 +87,7 @@ function capacity(reports) {
         (valid ? '<meter max="100" value="'+b.remaining_pct+'"></meter>' : '')+
         (b.reset_time && valid ? '<small data-until="'+Date.parse(b.reset_time)+'"></small>' : '')+'</div>';
     }).join('') : '<small>Quota unavailable</small>';
-    const live = state.runs.filter(r=>!r.simulate && !['SUCCEEDED','FAILED'].includes(r.status));
+    const live = state.runs.filter(r=>!r.simulate && !['SUCCEEDED','FAILED','BLOCKED'].includes(r.status));
     const tasks = live.flatMap(r=>r.steps || r.floor || []).filter(t=>t.provider===key);
     const busy = tasks.filter(t=>t.status==='RUNNING').length;
     const waiting = tasks.filter(t=>t.status==='PREFLIGHT' && !t.held).length;
@@ -141,7 +141,7 @@ export function rooms({run, view, looks, reports, select, switchRun, openCompose
       const messages = run.steps.flatMap(s=>(s.mail||[]).map(m=>({...m,task:s})));
       if (messages.length) markup = messages.map(m=>{
         let stateLabel = m.state;
-        if (['FAILED','SUCCEEDED'].includes(run.status)) {
+        if (['FAILED','SUCCEEDED','BLOCKED'].includes(run.status)) {
           if (m.state==='sent') stateLabel='delivery unconfirmed';
           if (['queued','scheduled'].includes(m.state)) stateLabel='not sent';
         }
@@ -174,7 +174,7 @@ export function rooms({run, view, looks, reports, select, switchRun, openCompose
       (t.wake_at && !run.replay ? '<small>Check in <span data-until="'+Date.parse(t.wake_at)+'"></span></small>':'')+
       '</div>').join('')+capacity(reports);
   } else {
-    const activeRun = r=>!['SUCCEEDED','FAILED'].includes(r.status);
+    const activeRun = r=>!['SUCCEEDED','FAILED','BLOCKED'].includes(r.status);
     const floors = [...state.runs].sort((a,b)=>Number(activeRun(b))-Number(activeRun(a)));
     summary = floors.filter(activeRun).length+' active · '+new Set(floors.map(r=>r.repo_path)).size+' projects';
     markup = floors.map(r=>{

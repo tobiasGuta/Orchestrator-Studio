@@ -139,3 +139,12 @@ const withFollowup = project({...run,timeline:[
   {kind:'step_dispatched', step_id:writer.id,report_context:[],followup:true}
 ]});
 assert.ok(withFollowup.members.find(m=>m.id==='writer').dependencies[0].truncated);
+
+const blockedReview = {...run, status:'BLOCKED', steps:[
+  {...source, status:'BLOCKED'}, {...writer, status:'QUEUED'}
+]};
+const stopped = project(blockedReview, [], [event('step_retry', {})]);
+assert.equal(stopped.members.find(m => m.id==='research').state,'BLOCKED');
+assert.equal(stopped.members.find(m => m.id==='writer').state,'HELD');
+assert.equal(stopped.members.find(m => m.id==='writer').recent[0].label,'step retry');
+assert.ok(!JSON.stringify(stopped).includes('PRIVATE'));

@@ -7,6 +7,7 @@ import graphlib
 import hashlib
 import json
 import logging
+import re
 import uuid
 import tempfile
 from pathlib import Path
@@ -39,6 +40,31 @@ from .worktree import (
 )
 
 REVIEW_DIFF_LIMIT = 32_000
+
+
+REVIEW_INSTRUCTIONS = """
+Start your final response with exactly one JSON line:
+{"review":"complete"} if you completed the requested inspection, even if you found issues.
+{"review":"blocked"} if you could not complete it (missing access, evidence or required tools).
+On subsequent lines give your findings with evidence, or explain the blocker. Never claim
+completion just because the turn finished. Keep receipt markers on separate lines.
+"""
+
+
+def review_result(text: str) -> tuple[bool, str]:
+    """Require an explicit outcome and substantive report, independent of CLI success."""
+    header, _, body = text.strip().partition("\n")
+    body = body.strip()
+    # A duplicate or conflicting outcome is ambiguous. Only accept the single-field header.
+    marker = re.compile(r'\{\s*"review"\s*:\s*"(complete|blocked)"\s*\}')
+    match = marker.fullmatch(header.strip())
+    if not match:
+        return False, text
+    if match[1] == "blocked":
+        return False, body or "Reviewer reported a blocker."
+    if not body or any(marker.fullmatch(line.strip()) for line in body.splitlines()):
+        return False, text
+    return True, body
 
 
 class VerificationSetupError(RuntimeError):
@@ -183,9 +209,15 @@ class OrchestratorEngine:
                     kill_orphan_pgid(sess["pgid"], binary, wt)
                     expected = expected or sess["wip_commit_sha"]
                 msg = "Ready to resume"
+                pending = next((s for s in run["steps"] if s["pending_verification_sha"]), None)
                 if wt and not run["simulate"]:
                     await bind_peer(run["repo_path"], wt)
-                    if run.get("discussion"):
+                    if pending:
+                        if pending["pending_verification_sha"] != expected or pending["status"] != "VERIFICATION_GATE":
+                            raise RuntimeError("Invalid pending verification checkpoint")
+                        await require_checkpoint(wt, expected)
+                        msg = f"Ready to review verification at {expected[:8]}"
+                    elif run.get("discussion"):
                         await require_checkpoint(wt, run["base_sha"])
                     else:
                         await self._warn_files(run)
@@ -193,6 +225,8 @@ class OrchestratorEngine:
                         if not ok:
                             raise RuntimeError(msg)
                 for step in run["steps"]:
+                    if step is pending:
+                        continue
                     if step["status"] == "RUNNING":
                         self.db.record_event(rid, "attempt_interrupted", {}, step["id"])
                         self.db.transition_step(step["id"], "CRASH_RECOVERY")
@@ -241,7 +275,7 @@ class OrchestratorEngine:
                     await self._execute_dag(rid, simulate_quota_pause)
             except Exception as exc:
                 for step in self.db.list_steps(rid):
-                    if step["status"] not in {"FAILED", "SUCCEEDED"}:
+                    if step["status"] not in {"FAILED", "SUCCEEDED", "BLOCKED"}:
                         self.db.transition_step(step["id"], "FAILED", pause_reason=str(exc))
                 self.db.update_run(rid, status="FAILED", error=str(exc))
                 await self.emit(rid, "run_error", {"error": str(exc)})
@@ -453,6 +487,7 @@ class OrchestratorEngine:
         runners.resolve(run["repo_path"], approval["command"], VERIFY_COMMANDS)
         with self.db.tx():
             self.db.update_run(run_id, status="RUNNING")
+            self.db.update_step_fields(approval["step_id"], pending_verification_sha=None)
             event = self.db.record_event(run_id, "verification_approved", approval, approval["step_id"])
         waiter.set_result(None)
         await self.broadcast({"type": "event", "event": event})
@@ -460,7 +495,11 @@ class OrchestratorEngine:
 
     async def _request_verification(self, run, step) -> str:
         rid = run["id"]
-        sha = await self._checkpoint(run, f"chore(orch): review {step['task_id']} before verification")
+        sha = step.get("pending_verification_sha")
+        if sha:
+            await require_checkpoint(run["worktree_path"], sha)
+        else:
+            sha = await self._checkpoint(run, f"chore(orch): review {step['task_id']} before verification")
         if not sha:
             raise RuntimeError("Missing verification checkpoint")
         request = dict(request_id=uuid.uuid4().hex, step_id=step["id"], command=step["verify_cmd"], sha=sha)
@@ -469,6 +508,7 @@ class OrchestratorEngine:
         try:
             with self.db.tx():
                 self.db.update_run(rid, status="AWAITING_VERIFICATION")
+                self.db.update_step_fields(step["id"], pending_verification_sha=sha)
                 event = self.db.record_event(rid, "verification_requested", request, step["id"])
             await self.broadcast({"type": "event", "event": event})
             await self.broadcast_run_state(rid)
@@ -525,7 +565,7 @@ class OrchestratorEngine:
 
     async def cancel_run(self, run_id: str) -> dict[str, Any]:
         existing = self.db.get_run(run_id)
-        if not existing or existing["status"] in {"SUCCEEDED", "FAILED"}:
+        if not existing or existing["status"] in {"SUCCEEDED", "FAILED", "BLOCKED"}:
             return existing or {}
         self._cancelled_runs.add(run_id)
         t = self._run_tasks.get(run_id)
@@ -538,7 +578,7 @@ class OrchestratorEngine:
         run = self.db.get_run(run_id)
         if run:
             for s in run["steps"]:
-                if s["status"] not in ("SUCCEEDED", "FAILED"):
+                if s["status"] not in ("SUCCEEDED", "FAILED", "BLOCKED"):
                     self.db.transition_step(s["id"], "FAILED", pause_reason="Cancelled by operator")
             self.db.update_run(run_id, status="FAILED", error="Cancelled by operator")
             await self.emit(run_id, "run_cancelled", {})
@@ -716,6 +756,17 @@ class OrchestratorEngine:
             if not run:
                 return
             steps = run["steps"]
+            blocked = next((s for s in steps if s["status"] == "BLOCKED"), None)
+            if blocked:
+                self.db.update_run(run_id, status="BLOCKED", error=blocked["pause_reason"])
+                await self.broadcast_run_state(run_id)
+                return
+            # A pending gate is exclusive. Reissue approval without scheduling a model turn.
+            pending = next((s for s in steps if s["pending_verification_sha"]), None)
+            if pending:
+                await require_checkpoint(run["worktree_path"], pending["pending_verification_sha"])
+                await self._verify_completed_step(run, pending)
+                continue
             by_task_id = {s["task_id"]: s for s in steps}
             paused_providers = {s["provider"] for s in steps if s["status"] == "PAUSED_QUOTA"}
 
@@ -882,6 +933,12 @@ class OrchestratorEngine:
                     )
                 else:
                     prompt = self._build_step_prompt(run, step, resume_sid, context_refs)
+                review = (
+                    not run["simulate"] and not run.get("discussion")
+                    and step["sandbox"] == "read-only" and step["task_id"] != "plan"
+                )
+                if review:
+                    prompt += REVIEW_INSTRUCTIONS
                 prompt, mail, receipts = collaboration.prepare_turn(self.db, step, prompt, context_refs)
 
                 await self.emit(
@@ -914,7 +971,11 @@ class OrchestratorEngine:
             )
             self.db.update_step_fields(step_id, token_usage=usage.to_dict())
 
+            review_blocked = False
             if outcome.status == "SUCCESS":
+                if review:
+                    complete, outcome.response_text = review_result(outcome.response_text)
+                    review_blocked = not complete
                 if outcome.steered:
                     mid, receipts["operator"] = outcome.steered
                     mail = {"id": mid}
@@ -956,46 +1017,22 @@ class OrchestratorEngine:
                     continue
                 await self.broadcast_run_state(run_id)
 
-                try:
-                    v_ok, v_out = await self._run_verification_gate(run, step, attempt)
-                except VerificationSetupError as exc:
-                    message = str(exc)
-                    self.db.transition_step(
-                        step_id,
-                        "FAILED",
-                        attempt=attempt,
-                        pause_reason=message.partition("\n")[0],
-                        verify_output=message,
-                    )
-                    await self.emit(
-                        run_id,
-                        "verification_result",
-                        {"passed": False, "verify_cmd": step["verify_cmd"], "output": message[:2000]},
-                        step_id,
-                    )
-                    await self.emit(run_id, "step_failed", {"error": message[:2000]}, step_id)
-                    await self.broadcast_run_state(run_id)
-                    return
-                # A successful verification may still be followed by a worker shutdown timeout.
-                if v_ok:
-                    self.db.update_step_fields(
-                        step_id, verify_output=v_out, last_error_hash=None, consecutive_same_error=0
-                    )
-                else:
-                    self.db.update_step_fields(step_id, verify_output=v_out)
-                await self.emit(
-                    run_id,
-                    "verification_result",
-                    {"passed": v_ok, "verify_cmd": step.get("verify_cmd"), "output": v_out[:2000]},
-                    step_id=step_id,
-                )
-
-                if v_ok and not run["simulate"] and step["provider"] == "antigravity":
+                # A resident result is provisional until the process exits cleanly.
+                # Never persist a resumable verification request before that point.
+                if not run["simulate"] and step["provider"] == "antigravity":
                     outcome = await self.agy.finish_step(run_id, step_id, outcome)
                     if outcome.status != "SUCCESS":
                         self.db.transition_step(step_id, "RUNNING")
                 if outcome.status == "SUCCESS":
-                    self.db.update_step_fields(step_id, attempt=attempt)
+                    if review_blocked:
+                        reason = f"Review {step['task_id']} blocked or missing a complete report. Inspect the response."
+                        with self.db.tx():
+                            self.db.transition_step(step_id, "BLOCKED", attempt=attempt, pause_reason=reason)
+                            self.db.record_event(run_id, "step_blocked", {"error": reason}, step_id)
+                        await self.broadcast_run_state(run_id)
+                        return
+                    await self._verify_completed_step(run, step)
+                    return
 
             if outcome.status == "QUOTA_EXHAUSTED":
                 wip_sha = run.get("wip_commit_sha")
@@ -1093,67 +1130,100 @@ class OrchestratorEngine:
                 await self.broadcast_run_state(run_id)
                 return
 
-            if v_ok:
-                if not run["simulate"] and step.get("verify_cmd"):
-                    await require_checkpoint(
-                        run["worktree_path"], self.db.get_run(run_id)["wip_commit_sha"]
-                    )
-                elif not run["simulate"] and run.get("worktree_path"):
-                    await self._checkpoint(
-                        run,
-                        f"feat(orch): verified {step['task_id']} - {step['title']}",
-                    )
-                with self.db.tx():
-                    self.db.transition_step(step_id, "SUCCEEDED", pause_reason=None)
-                    self.db.record_event(run_id, "step_succeeded", {}, step_id)
-                await self.broadcast_run_state(run_id)
-                return
-
-            err_hash = hashlib.sha256(v_out.strip().encode("utf-8")).hexdigest()[:16]
-            same_cnt = (
-                int(step["consecutive_same_error"]) + 1 if step.get("last_error_hash") == err_hash else 1
+    async def _verify_completed_step(self, run, step):
+        """Apply the same verification and repair policy on fresh and recovered turns."""
+        run_id, step_id = run["id"], step["id"]
+        attempt = int(step["attempt"]) + 1
+        try:
+            v_ok, v_out = await self._run_verification_gate(run, step, attempt)
+        except VerificationSetupError as exc:
+            message = str(exc)
+            self.db.transition_step(
+                step_id,
+                "FAILED",
+                attempt=attempt,
+                pause_reason=message.partition("\n")[0],
+                verify_output=message,
             )
-            self.db.update_step_fields(
-                step_id, last_error_hash=err_hash, consecutive_same_error=same_cnt
-            )
-
-            repeated = same_cnt >= self.cfg.policy.max_consecutive_same_error
-            if repeated or attempt > self.cfg.policy.max_retries_per_task:
-                reason = (
-                    f"Loop guard tripped: identical verification failure repeated {same_cnt}x"
-                    if repeated else f"Verification failed after {attempt} attempts"
-                )
-                with self.db.tx():
-                    self.db.transition_step(step_id, "FAILED", pause_reason=reason)
-                    self.db.record_event(run_id, "step_failed", {
-                        "error": reason,
-                        "verification_exhausted": bool(step["verify_cmd"]) and not v_out.startswith("Tamper check failed:"),
-                    }, step_id)
-                await self.broadcast_run_state(run_id)
-                return
-
-            ladder: list[str] = step.get("escalate_to") or []
-            next_effort = step["effort"]
-            for level in ladder:
-                if EFFORT_ORDER.index(level) > EFFORT_ORDER.index(step["effort"]):
-                    next_effort = level
-                    break
-
-            self.db.update_step_fields(step_id, effort=next_effort)
             await self.emit(
                 run_id,
-                "effort_escalated",
-                {
-                    "task_id": step["task_id"],
-                    "provider": step["provider"],
-                    "model": step["model"],
-                    "from_effort": step["effort"],
-                    "to_effort": next_effort,
-                    "next_attempt": attempt + 1,
-                },
-                step_id=step_id,
+                "verification_result",
+                {"passed": False, "verify_cmd": step["verify_cmd"], "output": message[:2000]},
+                step_id,
             )
+            await self.emit(run_id, "step_failed", {"error": message[:2000]}, step_id)
             await self.broadcast_run_state(run_id)
+            return
+        reset = {"last_error_hash": None, "consecutive_same_error": 0} if v_ok else {}
+        self.db.update_step_fields(step_id, attempt=attempt, verify_output=v_out, **reset)
+        await self.emit(
+            run_id,
+            "verification_result",
+            {"passed": v_ok, "verify_cmd": step.get("verify_cmd"), "output": v_out[:2000]},
+            step_id=step_id,
+        )
+
+        if v_ok:
+            if not run["simulate"] and step.get("verify_cmd"):
+                await require_checkpoint(
+                    run["worktree_path"], self.db.get_run(run_id)["wip_commit_sha"]
+                )
+            elif not run["simulate"] and run.get("worktree_path"):
+                await self._checkpoint(
+                    run,
+                    f"feat(orch): verified {step['task_id']} - {step['title']}",
+                )
+            with self.db.tx():
+                self.db.transition_step(step_id, "SUCCEEDED", pause_reason=None)
+                self.db.record_event(run_id, "step_succeeded", {}, step_id)
+            await self.broadcast_run_state(run_id)
+            return
+
+        err_hash = hashlib.sha256(v_out.strip().encode("utf-8")).hexdigest()[:16]
+        same_cnt = (
+            int(step["consecutive_same_error"]) + 1 if step.get("last_error_hash") == err_hash else 1
+        )
+        self.db.update_step_fields(
+            step_id, last_error_hash=err_hash, consecutive_same_error=same_cnt
+        )
+
+        repeated = same_cnt >= self.cfg.policy.max_consecutive_same_error
+        if repeated or attempt > self.cfg.policy.max_retries_per_task:
+            reason = (
+                f"Loop guard tripped: identical verification failure repeated {same_cnt}x"
+                if repeated else f"Verification failed after {attempt} attempts"
+            )
+            with self.db.tx():
+                self.db.transition_step(step_id, "FAILED", pause_reason=reason)
+                self.db.record_event(run_id, "step_failed", {
+                    "error": reason,
+                    "verification_exhausted": bool(step["verify_cmd"]) and not v_out.startswith("Tamper check failed:"),
+                }, step_id)
+            await self.broadcast_run_state(run_id)
+            return
+
+        ladder: list[str] = step.get("escalate_to") or []
+        next_effort = step["effort"]
+        for level in ladder:
+            if EFFORT_ORDER.index(level) > EFFORT_ORDER.index(step["effort"]):
+                next_effort = level
+                break
+
+        self.db.transition_step(step_id, "PREFLIGHT", effort=next_effort)
+        await self.emit(
+            run_id,
+            "effort_escalated" if next_effort != step["effort"] else "step_retry",
+            {
+                "task_id": step["task_id"],
+                "provider": step["provider"],
+                "model": step["model"],
+                "from_effort": step["effort"],
+                "to_effort": next_effort,
+                "next_attempt": attempt + 1,
+            },
+            step_id=step_id,
+        )
+        await self.broadcast_run_state(run_id)
 
     def _build_step_prompt(self, run, step, resume_sid, context_refs=None):
         cmd = step.get("verify_cmd")
@@ -1324,6 +1394,8 @@ class OrchestratorEngine:
             prompt = (
                 context + "Inspect the repository read-only. Plan only the tasks needed for the goal. "
                 "Choose role IDs from this roster and respect sandbox permissions. "
+                "For read-only workers allow repository inspection using their permitted tools. "
+                "A null verify_cmd skips host verification, not file inspection. "
                 f"Workers: {json.dumps(roster)}\n"
                 f"Use only {choices} or null for verify_cmd. "
                 f"{'Prefer studio-test for this project. ' if runner else ''}Goal: {run['goal']}"

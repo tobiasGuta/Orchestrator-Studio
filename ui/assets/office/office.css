@@ -292,5 +292,5 @@
 .floorRole[data-status=RUNNING]::before {background:var(--accent)}
 .floorRole[data-status=SUCCEEDED]::before {background:#16a879}
 .floorRole[data-status=PAUSED_QUOTA]::before {background:#e29414}
-.floorRole[data-status=FAILED]::before {background:#de514d}
+.floorRole[data-status=BLOCKED], .floorRole[data-status=FAILED]::before {background:#de514d}
 @media(max-width:480px){.memoryFields {grid-template-columns:minmax(0,1fr)}}

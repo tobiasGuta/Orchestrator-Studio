@@ -22,6 +22,7 @@ TASK_STATES: set[str] = {
     "VERIFICATION_GATE",
     "SUCCEEDED",
     "FAILED",
+    "BLOCKED",
 }
 
 VALID_STEP_TRANSITIONS: dict[str, set[str]] = {
@@ -32,9 +33,10 @@ VALID_STEP_TRANSITIONS: dict[str, set[str]] = {
     "PAUSED_QUOTA": {"PREFLIGHT", "FAILED"},
     "OVERLOAD_BACKOFF": {"RUNNING", "PREFLIGHT", "FAILED"},
     "CRASH_RECOVERY": {"PREFLIGHT", "FAILED"},
-    "VERIFICATION_GATE": {"SUCCEEDED", "RUNNING", "PREFLIGHT", "FAILED"},
+    "VERIFICATION_GATE": {"BLOCKED", "SUCCEEDED", "RUNNING", "PREFLIGHT", "FAILED"},
     "SUCCEEDED": set(),
     "FAILED": set(),
+    "BLOCKED": set(),
 }
 
 
@@ -212,6 +214,8 @@ class StateDB:
             )
 
         with self.tx() as conn:
+            if not any(row["name"] == "pending_verification_sha" for row in conn.execute("PRAGMA table_info(steps)")):
+                conn.execute("ALTER TABLE steps ADD COLUMN pending_verification_sha TEXT")
             if not any(row["name"] == "display_name" for row in conn.execute("PRAGMA table_info(runs)")):
                 conn.execute("ALTER TABLE runs ADD COLUMN display_name TEXT")
             if not any(row["name"] == "base_branch" for row in conn.execute("PRAGMA table_info(runs)")):
@@ -221,7 +225,7 @@ class StateDB:
         with self.tx() as conn:
             return (
                 conn.execute(
-                    "DELETE FROM runs WHERE id = ? AND status IN ('SUCCEEDED', 'FAILED')", (run_id,)
+                    "DELETE FROM runs WHERE id = ? AND status IN ('SUCCEEDED', 'FAILED', 'BLOCKED')", (run_id,)
                 ).rowcount
                 == 1
             )
@@ -368,7 +372,7 @@ class StateDB:
                           CASE WHEN kind='step_dispatched' THEN json_extract(payload_json,'$.report_context') END AS context_json,
                           CASE WHEN kind='verification_result' THEN json_extract(payload_json,'$.passed') END AS passed
                    FROM events WHERE run_id = ?
-                   AND kind IN ('step_dispatched','verification_result','step_failed',
+                   AND kind IN ('step_dispatched','verification_result','step_failed','step_blocked',
                                 'paused_quota','overload_backoff','plan_generated',
                                 'run_cancelled','run_error','attempt_interrupted')
                    ORDER BY id""",
@@ -400,7 +404,7 @@ class StateDB:
                                  THEN 'setup' END END AS failure
                    FROM events WHERE run_id=? AND kind IN
                       ('step_dispatched','verification_requested','verification_approved','verification_result',
-                       'step_failed','step_succeeded','paused_quota','overload_backoff','plan_generated',
+                       'step_failed','step_blocked','step_succeeded','paused_quota','overload_backoff','plan_generated',
                        'plan_approved','run_resumed','run_cancelled','run_error','attempt_interrupted')
                    ORDER BY id""", (run_id,)
             )
@@ -422,7 +426,7 @@ class StateDB:
                           json_extract(snapshot, '$.discussion') AS discussion
                    FROM runs LEFT JOIN run_profiles ON run_id=runs.id
                    WHERE runs.id IN (SELECT id FROM runs ORDER BY created_at DESC LIMIT ?)
-                      OR (? AND status NOT IN ('SUCCEEDED', 'FAILED'))
+                      OR (? AND status NOT IN ('SUCCEEDED', 'FAILED', 'BLOCKED'))
                    ORDER BY created_at DESC""",
                 (limit, include_active),
             ).fetchall()
@@ -515,6 +519,7 @@ class StateDB:
             "output_text",
             "structured_json",
             "verify_output",
+            "pending_verification_sha",
             "token_usage",
         }:
             raise ValueError("Invalid step field")
@@ -541,6 +546,8 @@ class StateDB:
             updates = self._step_updates(fields)
             if "token_usage" in updates:
                 updates["token_usage_json"] = json.dumps(updates.pop("token_usage"))
+            if current == "VERIFICATION_GATE" and new_status != current:
+                updates["pending_verification_sha"] = None
             updates["status"] = new_status
             updates["updated_at"] = utc_now_iso()
             cols = ", ".join(f"{k} = ?" for k in updates)

@@ -158,12 +158,12 @@ export function update(active, events, quotas, config, profile, offline) {
     $('officeLibrary').close();
     $('officeCompose').close();
     selectRoom(run?.discussion ? 'links' : 'tasks');
-    selected = view.members.find(m => ['DENIED','SETUP_ERROR','FAILED','VERIFY_APPROVAL','PAUSED_QUOTA','RUNNING','REVIEWING','PLANNING'].includes(m.state))?.id;
+    selected = view.members.find(m => ['DENIED','SETUP_ERROR','BLOCKED','FAILED','VERIFY_APPROVAL','PAUSED_QUOTA','RUNNING','REVIEWING','PLANNING'].includes(m.state))?.id;
     if (!selected) selected = view.members.find(m => m.dependencies.length)?.id;
   }
   if (page*capacity >= view.members.length) page = 0;
   previous = transitions(view, reset || stale ? null : previous);
-  $('officeReplay').hidden = !!replay || !['SUCCEEDED','FAILED'].includes(run?.status);
+  $('officeReplay').hidden = !!replay || !['SUCCEEDED','FAILED','BLOCKED'].includes(run?.status);
   $('officeReplay').disabled = stale;
   $('officeAsk').hidden = !!replay || !run?.team?.length;
   $('officeReplan').hidden = $('officeAsk').hidden || !!run?.discussion;

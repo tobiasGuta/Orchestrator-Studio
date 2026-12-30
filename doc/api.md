@@ -79,6 +79,14 @@ Paths below include `/api`. Replace `{id}` with the run ID.
 | `reserve_pct` | Integer 0–90, default 0. Require remaining quota above this percentage before each live turn. A child discussion inherits at least this threshold. |
 | `simulate_quota_pause` | Defaults to false. Set true with `simulate: true` and `require_approval: false` for a pause exercise. |
 
+## Review and retry outcomes
+
+Live read-only project workers start their final response with a single JSON line, either `{"review":"complete"}` or `{"review":"blocked"}`, followed by a report. Studio removes the header from valid reports. Completion means the requested inspection was performed and may include findings that need work. Planning, discussions and simulations use their existing formats.
+
+A blocked outcome, invalid header or missing report produces `step_blocked`. The step and run end in `BLOCKED`. Studio preserves the response for inspection, stops scheduling dependent tasks and prevents merging. A provider denial or transport error still follows the existing failure path.
+
+Verification repairs emit `step_retry` when effort stays the same and `effort_escalated` only when it increases. Both events include `from_effort`, `to_effort` and `next_attempt`. For runs recorded before this change, compare the two effort fields.
+
 ## Approve a plan
 
 While the run is `AWAITING_APPROVAL`, read `run.steps` in returned order. Review each pending task. For a live plan, collect the non-null commands of pending steps in that order, preserving duplicates. Have the operator review the planned commands. Each execution needs separate approval after the edits. For a [project runner](configuration.md#trusted-project-runners), send the entire returned `verify_cmd` string, including the JSON argument list after `studio-test`. The alias alone cannot approve a command.
