@@ -110,9 +110,10 @@
           <section class="card composer">
             <div class="row">
               <h2>
-                <svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#square-terminal" /></svg> New
-                run
+                <svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#square-terminal" /></svg>
+                <span id="setupHeading">New run</span>
               </h2>
+              <button id="switchSetup" class="sm" type="button" hidden>New run</button>
               <div class="tools dry">
                 <label class="toggle"><input id="chkSimulate" type="checkbox" checked />Dry run</label>
                 <button aria-label="About dry runs" aria-describedby="dryHelp" class="icon help">
@@ -124,6 +125,7 @@
                 >
               </div>
             </div>
+            <small id="setupInfo" hidden></small>
             <div class="profileRow">
               <div class="field">
                 <label for="profileSelect">Orchestration profile</label>
@@ -175,40 +177,42 @@
                 <button id="chooseRepo" class="primary" disabled>Select repository</button>
               </div>
             </dialog>
-            <div class="field">
-              <div class="row">
-                <label for="goalInput">Engineering goal</label
-                ><button type="button" class="guideLink" data-guide="goals" aria-haspopup="dialog">
-                  See examples
+            <div id="launchFields">
+              <div class="field">
+                <div class="row">
+                  <label for="goalInput">Engineering goal</label
+                  ><button type="button" class="guideLink" data-guide="goals" aria-haspopup="dialog">
+                    See examples
+                  </button>
+                </div>
+                <textarea
+                  id="goalInput"
+                  rows="3"
+                  placeholder="Describe what you want the agents to build or fix…"
+                ></textarea>
+              </div>
+              <div class="liveOptions" id="liveOptions" hidden>
+                <label>Pause at or below
+                  <select id="runReserve">
+                    <option value="0">Quota exhausted</option><option value="5">5% left</option>
+                    <option value="10">10% left</option><option value="20">20% left</option><option value="30">30% left</option>
+                  </select>
+                </label>
+                <label><input type="checkbox" id="steerCodex"> Enable live Codex steering</label>
+                <small>One live turn per provider across projects. Thresholds are checked before each turn and cannot cap its cost. Steering uses the experimental Codex App Server for worker tasks.</small>
+              </div>
+              <div id="quotaWarning" role="status" hidden></div>
+              <div class="row launch">
+                <div class="tools">
+                  <label><input id="chkApproval" type="checkbox" checked />Require approval</label
+                  ><label id="pauseOption" title="Simulate a pause during execution to test quota recovery"
+                    ><input id="chkSimPause" type="checkbox" />Simulate quota pause</label
+                  >
+                </div>
+                <button class="primary" data-action="launchRun">
+                  <svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#play" /></svg> Launch run
                 </button>
               </div>
-              <textarea
-                id="goalInput"
-                rows="3"
-                placeholder="Describe what you want the agents to build or fix…"
-              ></textarea>
-            </div>
-            <div class="liveOptions" id="liveOptions" hidden>
-              <label>Pause at or below
-                <select id="runReserve">
-                  <option value="0">Quota exhausted</option><option value="5">5% left</option>
-                  <option value="10">10% left</option><option value="20">20% left</option><option value="30">30% left</option>
-                </select>
-              </label>
-              <label><input type="checkbox" id="steerCodex"> Enable live Codex steering</label>
-              <small>One live turn per provider across projects. Thresholds are checked before each turn and cannot cap its cost. Steering uses the experimental Codex App Server for worker tasks.</small>
-            </div>
-            <div id="quotaWarning" role="status" hidden></div>
-            <div class="row launch">
-              <div class="tools">
-                <label><input id="chkApproval" type="checkbox" checked />Require approval</label
-                ><label id="pauseOption" title="Simulate a pause during execution to test quota recovery"
-                  ><input id="chkSimPause" type="checkbox" />Simulate quota pause</label
-                >
-              </div>
-              <button class="primary" data-action="launchRun">
-                <svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#play" /></svg> Launch run
-              </button>
             </div>
           </section>
           <section class="card" id="activeRunCard">
@@ -279,15 +283,18 @@
                 <svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#save" /></svg> Save
               </button>
             </div>
-            <div class="registryActions">
-              <button id="editProfile">Edit profile</button><button id="addProfile">+ Profile</button
-              ><button id="addRole">+ Role</button>
+            <small id="recordedRoleNote" hidden></small>
+            <div id="registryTools">
+              <div class="registryActions">
+                <button id="editProfile">Edit profile</button><button id="addProfile">+ Profile</button
+                ><button id="addRole">+ Role</button>
+              </div>
+              <div class="row roleHelp">
+                <small>Roles are shared across profiles.</small>
+                <button class="guideLink" data-guide="roles" aria-haspopup="dialog">Role guide</button>
+              </div>
+              <div id="draftNote" hidden>Unsaved changes <button id="discardRoles">Discard</button></div>
             </div>
-            <div class="row roleHelp">
-              <small>Roles are shared across profiles.</small>
-              <button class="guideLink" data-guide="roles" aria-haspopup="dialog">Role guide</button>
-            </div>
-            <div id="draftNote" hidden>Unsaved changes <button id="discardRoles">Discard</button></div>
             <div id="rolesContainer"></div>
             <dialog id="profileEditor">
               <form id="profileForm">
@@ -467,6 +474,7 @@
         </form>
       </dialog>
     </main>
+    <script src="/assets/run-setup.js"></script>
     <script src="/assets/office/navigation.js"></script>
     <script>
       const launchToken = new URLSearchParams(location.hash.slice(1)).get("token");
@@ -481,6 +489,7 @@
         catalog: {},
         providerModels: { antigravity: [], openai: [] },
         runs: [],
+        followLatest: true,
         activeRunId: null,
         activeRun: null,
         events: [],
@@ -596,12 +605,14 @@
             notifyRun(data.run);
             upsertRunSummary(data.run);
             if (state.activeRunId === data.run.id) {
+              detailRevision = null;
               state.activeRun = data.run;
               renderActiveRun();
               if (state.activeTab === "diff") loadDiff(data.run.id).catch(showError);
             } else if (inOffice()) syncOffice();
           } else if (data.type === "event" && data.event) {
             if (state.activeRunId === data.event.run_id) {
+              if (state.events.some(event => event.id === data.event.id)) return;
               state.events.push(data.event);
               if (state.events.length > 300) state.events.shift();
               queueStream();
@@ -612,7 +623,7 @@
           } else if (data.type === "quota_update") {
             renderQuotas(data.quotas);
           } else if (data.type === "config_updated") {
-            state.config = data.config;
+            if (JSON.stringify(state.config) === JSON.stringify(savedConfig)) state.config = data.config;
             savedConfig = structuredClone(data.config);
             showQuotaWarning();
             state.yaml = data.yaml;
@@ -659,7 +670,7 @@
         renderYaml();
         renderRunList();
         $("officeTab").disabled = false;
-        if (state.runs.length) selectRun(state.runs[0].id).catch(showError);
+        if (state.runs.length) await selectRun(state.runs[0].id, true).catch(showError);
       }
 
       const logo = (p) =>
@@ -785,12 +796,12 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
           [p.planner, ...p.workers].filter((k) => config.roles[k]?.enabled).map((k) => [k, config.roles[k]]),
         );
       }
-      function rememberKey() {
-        return "studio.profile:" + $("repoPath").value.trim();
+      function rememberKey(path = $("repoPath").value) {
+        return "studio.profile:" + path.trim();
       }
-      function remembered() {
+      function remembered(path) {
         try {
-          return localStorage.getItem(rememberKey());
+          return localStorage.getItem(rememberKey(path));
         } catch {
           return null;
         }
@@ -804,17 +815,29 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
         renderRoles();
       }
       $("repoPath").addEventListener("change", restoreProject);
+      window.addEventListener("storage", event => {
+        if (event.key === rememberKey() || event.key === null) {
+          if (setupDraft) showRunSetup();
+          else $("rememberProfile").checked = remembered() === selectedProfile;
+        }
+      });
       $("rememberProfile").onchange = (e) => {
         try {
-          if (e.target.checked) localStorage.setItem(rememberKey(), selectedProfile);
+          if (e.target.checked) localStorage.setItem(rememberKey(), setupDraft ? state.activeRun.profile : selectedProfile);
           else localStorage.removeItem(rememberKey());
+          if (setupDraft) showRunSetup();
         } catch {
           e.target.checked = false;
           alert("Browser storage unavailable");
         }
       };
       $("profileSelect").onchange = (e) => {
+        const remember = $("rememberProfile").checked;
         selectedProfile = e.target.value;
+        if (remember && Object.hasOwn(savedConfig.profiles, selectedProfile)) {
+          try { localStorage.setItem(rememberKey(), selectedProfile); }
+          catch { alert("Browser storage unavailable"); }
+        }
         renderRoles();
       };
       function updateProfiles() {
@@ -833,9 +856,9 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
         showQuotaWarning();
         markDraft();
       }
-      function renderTeam(dirty) {
-        const { roles, profiles } = state.config;
-        const profile = profiles[selectedProfile];
+      function renderTeam(dirty, {roles, profile} = {
+        roles: state.config.roles, profile: state.config.profiles[selectedProfile],
+      }) {
         const workers = profile.workers.filter((id) => roles[id].enabled);
         const canWrite = workers.some((id) => roles[id].sandbox === "workspace-write");
         const member = (id, assignment) => {
@@ -855,20 +878,24 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
           </button>`;
         };
         $("teamSummary").textContent = [
-          "1 planner",
+          ...(profile.planner ? ["1 planner"] : []),
           workers.length + (workers.length === 1 ? " worker" : " workers"),
           canWrite ? "Write enabled" : "Read-only",
           ...(dirty ? ["Unsaved changes"] : []),
         ].join(" · ");
-        $("teamTree").innerHTML = member(profile.planner, "Planner") +
-          `<div class="teamWorkers">${workers.map((id) => member(id, "Worker")).join("")}</div>`;
-        $("teamOverview").hidden = false;
+        const cards = workers.map(id => member(id, "Worker")).join("");
+        $("teamTree").innerHTML = profile.planner
+          ? member(profile.planner, "Planner") + `<div class="teamWorkers">${cards}</div>`
+          : cards;
+        $("teamTree").classList.toggle("unplanned", !profile.planner);
+        $("teamOverview").hidden = !profile.planner && !workers.length;
       }
       $("editTeam").onclick = () => editProfile(false);
       $("teamTree").onclick = (event) => {
         const member = event.target.closest("[data-member]");
         if (!member) return;
         const panel = $("rolesContainer").querySelector(`details[data-name="${CSS.escape(member.dataset.member)}"]`);
+        if (!panel) return;
         panel.open = true;
         panel.querySelector("summary").focus({ preventScroll: true });
         panel.scrollIntoView({ block: "nearest" });
@@ -1001,6 +1028,7 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
 
       $("closeProfile").onclick = () => $("profileEditor").close();
       function renderRoles() {
+        if (setupDraft) return showRunSetup();
         if (state.config) updateProfiles();
         if (!state.config) return;
         const expanded = new Set(
@@ -1095,6 +1123,7 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
       }
 
       async function saveRoleConfig() {
+        if (setupDraft) return;
         try {
           const data = await api("/api/config", { method: "PUT", body: JSON.stringify(state.config) });
           state.config = data.config;
@@ -1109,16 +1138,75 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
         }
       }
 
-      async function loadRuns() {
-        const data = await api("/api/runs");
-        state.runs = data.runs || [];
-        renderRunList();
+      // A CLI engine can write to the same SQLite database without sharing this
+      // server's WebSocket hub. Reconcile both views without resetting user input.
+      let refreshingRuns = false, refreshAgain = false, selection = 0;
+      let detailRevision = null;
+
+      function runRevision(run) {
+        return run && JSON.stringify([run.id, run.status, run.updated_at, run.display_name,
+          run.last_event_id, run.floor]);
+      }
+
+      async function loadRuns(force = true) {
+        if (refreshingRuns) {
+          refreshAgain ||= force;
+          return;
+        }
+        refreshingRuns = true;
+        try {
+          const previous = state.runs, ticket = selection;
+          const { runs } = await api("/api/runs", {signal: AbortSignal.timeout(10000)});
+          // A socket update or deletion supersedes an older history response.
+          if (previous !== state.runs) {
+            if (force) detailRevision = null;
+            return;
+          }
+          const changed = runs.length !== previous.length ||
+            runs.some((run, i) => runRevision(run) !== runRevision(previous[i]));
+          if (changed) {
+            for (const run of runs) {
+              const old = previous.find(item => item.id === run.id);
+              if (old && old.status !== run.status) notifyRun(run);
+            }
+            state.runs = runs;
+            renderRunList();
+            syncOffice();
+          }
+
+          if (ticket !== selection) return;
+          if (state.followLatest && shouldFollowRun(runs[0])) {
+            await selectRun(runs[0].id, true);
+            return;
+          }
+          const id = state.activeRunId;
+          const summary = runs.find(run => run.id === id);
+          // A selected run may have fallen outside the history window. Only a
+          // detail 404 proves deletion. Retry failed detail reads next tick.
+          const revision = runRevision(summary) ?? id;
+          if (id && (force || (!officeDisconnected && officeNeedsRefresh) || revision !== detailRevision)) {
+            await readSelectedRun(id, revision);
+          }
+          if (!refreshAgain && !officeDisconnected && officeNeedsRefresh) {
+            officeNeedsRefresh = false;
+            syncOffice();
+          }
+        } finally {
+          refreshingRuns = false;
+          if (refreshAgain) {
+            refreshAgain = false;
+            refreshVisibleRuns(true);
+          }
+        }
+      }
+
+      function refreshVisibleRuns(force = false) {
+        if (!document.hidden) loadRuns(force).catch(error => console.warn("Run refresh failed", error.message));
       }
 
       function upsertRunSummary(run) {
         const idx = state.runs.findIndex((r) => r.id === run.id);
-        if (idx >= 0) state.runs[idx] = run;
-        else state.runs.unshift(run);
+        state.runs = idx < 0 ? [run, ...state.runs] : state.runs.map((item, i) => i === idx ? run : item);
         renderRunList();
       }
 
@@ -1153,24 +1241,56 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
           `<div class="empty"><svg class="ico" aria-hidden="true"><use href="/assets/icons.svg#inbox"/></svg> No runs yet</div>`;
       }
 
-      async function selectRun(runId) {
+      async function selectRun(runId, followLatest = false) {
+        state.followLatest = followLatest;
+        selection++;
+        detailRevision = null;
         focusStep = null;
         state.activeRunId = runId;
         state.approvalOverrides = {};
         state.assignments = {};
         state.autoReplan = false;
-        const data = await api(`/api/runs/${runId}`);
-        if (state.activeRunId !== runId) return;
-        state.activeRun = data.run;
-        state.events = data.events || [];
-        renderRunList();
-        renderActiveRun();
-        renderStream();
-        renderVerifyTab();
-        if (state.activeTab === "diff") loadDiff(runId).catch(showError);
+        await readSelectedRun(runId, runRevision(state.runs.find(run => run.id === runId)), true);
+        if (!followLatest && state.activeRun?.id === runId) showRunSetup();
+      }
+
+      async function readSelectedRun(runId, revision, selecting = false) {
+        const ticket = selection, before = state.activeRun;
+        const current = () => ticket === selection && state.activeRunId === runId;
+        let data;
+        try {
+          data = await api("/api/runs/" + encodeURIComponent(runId), {signal: AbortSignal.timeout(10000)});
+        } catch (error) {
+          if (!current()) return;
+          if (error.status === 404) return removeHistory(runId);
+          throw error;
+        }
+        if (!current()) return;
+        // Preserve newer socket events and snapshots received during this read.
+        const events = data.events || [];
+        const last = events.at(-1)?.id || 0;
+        const newer = state.events.filter(event => event.run_id === runId && event.id > last);
+        const next = events.concat(newer).slice(-300);
+        const streamChanged = selecting || state.events.length !== next.length ||
+          next.some((event, i) => event.id !== state.events[i].id);
+        state.events = next;
+        if (state.activeRun === before) {
+          detailRevision = revision;
+          if (selecting || JSON.stringify(before) !== JSON.stringify(data.run)) {
+            state.activeRun = data.run;
+            renderRunList();
+            renderActiveRun();
+            if (state.activeTab === "diff") loadDiff(runId).catch(showError);
+          }
+        }
+        if (streamChanged) {
+          renderStream();
+          syncOffice();
+        }
       }
 
       async function launchRun() {
+        if (setupDraft) return;
         if (!$("goalInput").value.trim()) return $("goalInput").focus();
         try {
           const body = {
@@ -1256,6 +1376,8 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
         syncOffice();
         const r = state.activeRun;
         if (!r) return;
+        if (setupDraft || ($("switchSetup").hidden && !draftTouched)) showRunSetup();
+        $("switchSetup").hidden = false;
         $("activeRunTitle").innerHTML =
           `${esc(r.display_name || r.id)} · <span style="color:var(--text);text-transform:none;letter-spacing:0;">${esc(r.goal)}</span>`;
 
@@ -1357,6 +1479,7 @@ ${reset && !b.disabled ? `<small data-reset="${Date.parse(b.reset_time)}"></smal
         state.runs = state.runs.filter((r) => r.id !== id);
         if (state.activeRunId === id) {
           state.activeRunId = state.activeRun = null;
+          showNewRun();
           state.events = [];
           syncOffice();
           state.approvalOverrides = {};
@@ -2000,7 +2123,7 @@ ${s.verify_output}`
         if (task) state.approvalOverrides[task] = target.value;
       });
       document.addEventListener("click", async ({ target }) => {
-        const control = target.closest("[data-action],[data-tab],[data-run]");
+        const control = target.closest("[data-action],[data-tab],button[data-run]");
         if (!control) return;
         const { action, tab, run } = control.dataset;
         try {
@@ -2026,6 +2149,10 @@ ${s.verify_output}`
       if (studioToken) {
         loadInitial().then(() => {
           connectWS();
+          setInterval(refreshVisibleRuns, 5000);
+          window.addEventListener("focus", () => refreshVisibleRuns(true));
+          document.addEventListener("visibilitychange", () => refreshVisibleRuns(true));
+          window.addEventListener("pageshow", () => refreshVisibleRuns(true));
           refreshQuotas(false);
         }).catch(showError);
       } else {

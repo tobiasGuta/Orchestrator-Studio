@@ -113,3 +113,13 @@
   .teamMember { padding: 8px; gap: 6px; flex-wrap: wrap; }
   .teamPolicy { flex-basis: 100%; display: flex; gap: 8px; margin-left: 30px; }
 }
+
+#switchSetup { margin-right: auto; }
+#setupInfo, #recordedRoleNote {
+  display: block;
+  margin-top: 10px;
+  overflow-wrap: anywhere;
+}
+.recordedTasks { display: grid; gap: 6px; overflow-wrap: anywhere; }
+.teamTree.unplanned > .teamMember::before { display: none; }
+.composer > .row { flex-wrap: wrap; }

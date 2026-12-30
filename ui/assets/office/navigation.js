@@ -1,7 +1,7 @@
 // Reuse the dashboard's authenticated socket, run selection and quota reports.
 // The room and sprite atlases are only loaded when someone opens the office.
 let officeView, officeTimer, officePreview = false, officeDisconnected = true;
-let officeNeedsRefresh = false, officeConnection = 0;
+let officeNeedsRefresh = false;
 const inOffice = () => !document.getElementById("office").hidden;
 
 function officeError(error) {
@@ -28,7 +28,6 @@ async function changeView(open) {
     if (!inOffice()) return;
     officeView.show();
     syncOffice();
-    if (officeNeedsRefresh && !officeDisconnected) await refreshOffice();
   } catch (error) { officeError(error); }
 }
 
@@ -53,51 +52,24 @@ function officeEvent(event) {
 }
 
 function officeOffline() {
-  officeConnection++;
   officeDisconnected = officeNeedsRefresh = true;
   syncOffice();
 }
 
 function officeConnected() {
   officeDisconnected = false;
-  if (inOffice() && officeNeedsRefresh) refreshOffice();
-  else syncOffice();
-}
-
-async function refreshOffice() {
-  const connection = officeConnection;
-  try {
-    await loadRuns();
-    const id = state.activeRunId;
-    if (id) {
-      const current = state.activeRun;
-      const data = await api("/api/runs/" + encodeURIComponent(id)).catch(error => {
-        if (error.status !== 404) throw error;
-        // A completed run may have been deleted from another tab while offline.
-        if (connection === officeConnection) removeHistory(id);
-        return null;
-      });
-      // A newer socket snapshot or a user selection takes precedence.
-      if (connection !== officeConnection) return;
-      if (data && id === state.activeRunId && current === state.activeRun) {
-        state.activeRun = data.run;
-        state.events = data.events || [];
-        renderActiveRun();
-        renderStream();
-        renderVerifyTab();
-      }
-    }
-    if (connection !== officeConnection) return;
-    officeNeedsRefresh = false;
-    officeError(null);
-    syncOffice();
-  } catch (error) { officeError(error); }
+  syncOffice();
+  refreshVisibleRuns(true);
 }
 
 function openMonitor(task) {
   const preview = officePreview;
   changeView(false);
-  if (!state.activeRun || preview) return $("goalInput").focus();
+  if (!state.activeRun || preview) {
+    showNewRun();
+    return $("goalInput").focus();
+  }
+  showRunSetup();
   focusStep = task || null;
   renderActiveRun();
   if (state.activeRun.status === "AWAITING_VERIFICATION") switchTab("diff");

@@ -419,7 +419,8 @@ class StateDB:
     def list_runs(self, limit: int = 30, *, include_active: bool = False) -> list[dict[str, Any]]:
         with self.read() as conn:
             rows = conn.execute(
-                """SELECT runs.*, json_extract(snapshot, '$.id') AS profile,
+                """SELECT runs.*, (SELECT MAX(id) FROM events WHERE run_id=runs.id) AS last_event_id,
+                          json_extract(snapshot, '$.id') AS profile,
                           json_extract(snapshot, '$.name') AS profile_name,
                           json_extract(snapshot, '$.reserve_pct') AS reserve_pct,
                           json_extract(snapshot, '$.steering') AS steering,
@@ -436,7 +437,7 @@ class StateDB:
                 d["simulate"] = bool(d["simulate"])
                 d["require_approval"] = bool(d["require_approval"])
                 d["floor"] = [dict(item) for item in conn.execute(
-                    """SELECT role,status,provider,json_extract(token_usage_json,'$.total_tokens') AS tokens,
+                    """SELECT role,status,provider,steps.updated_at,json_extract(token_usage_json,'$.total_tokens') AS tokens,
                               h.step_id IS NOT NULL AS held
                        FROM steps LEFT JOIN office_holds h ON h.step_id=steps.id WHERE run_id=?""",
                     (d["id"],),
